@@ -1,0 +1,113 @@
+diff --git a/dawamkom-ios/offline-punch-feedback.js b/dawamkom-ios/offline-punch-feedback.js
+index 515a2df..0830931 100644
+--- a/dawamkom-ios/offline-punch-feedback.js
++++ b/dawamkom-ios/offline-punch-feedback.js
+@@ -68,7 +68,7 @@ export function punchPositionError(sites, coords) {
+       Math.sin(rad(coords.longitude - site.longitude) / 2) ** 2;
+     const metres = 6371000 * 2 * Math.asin(Math.sqrt(Math.min(1, a)));
+     if (metres <= site.radius) inside = true;
+-    if (metres + coords.accuracy <= site.radius) return null;
++    if (metres <= site.radius && coords.accuracy <= Math.max(100, site.radius)) return null;
+   }
+   return inside ? queuedPunchRejection('Location accuracy is too low. Move closer to the workplace centre and try again.') :
+     punchMessages.outsideLocation;
+diff --git a/public/punch-feedback.js b/public/punch-feedback.js
+index 8a2d6f9..c125482 100644
+--- a/public/punch-feedback.js
++++ b/public/punch-feedback.js
+@@ -68,7 +68,7 @@ export function punchPositionError(sites, coords) {
+       Math.sin(rad(coords.longitude - site.longitude) / 2) ** 2;
+     const metres = 6371000 * 2 * Math.asin(Math.sqrt(Math.min(1, a)));
+     if (metres <= site.radius) inside = true;
+-    if (metres + coords.accuracy <= site.radius) return null;
++    if (metres <= site.radius && coords.accuracy <= Math.max(100, site.radius)) return null;
+   }
+   return inside ? queuedPunchRejection('Location accuracy is too low. Move closer to the workplace centre and try again.') :
+     punchMessages.outsideLocation;
+diff --git a/server.mjs b/server.mjs
+index 91c6abb..9bf2b8e 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -2050,6 +2050,7 @@ function punchLocations(workspace, employeeId, day = date()) {
+     .filter(({branch,site}) => override ? site.id === override : assignedToPunchLocation(branch, site, person))
+     .map(({site}) => site);
+ }
++const punchAccuracyLimit = site => Math.max(100, site.radius);
+ function verifyPunchLocation(workspace, employeeId, latitude, longitude, accuracy, day) {
+   const locations = punchLocations(workspace, employeeId, day);
+   if (!locations.length) return {error:'Ask your employer to set a workplace location first.'};
+@@ -2058,7 +2059,9 @@ function verifyPunchLocation(workspace, employeeId, latitude, longitude, accurac
+   const nearby = locations.map(site => ({site, metres: distance(latitude, longitude, site)}))
+     .filter(({site, metres}) => metres <= site.radius).sort((a, b) => a.metres - b.metres);
+   if (!nearby.length) return {error:'You are outside the approved workplace area.'};
+-  const match = nearby.find(({site, metres}) => metres + accuracy <= site.radius);
++  // The reported point is inside the area. Accept it unless the phone itself says the
++  // reading is too vague (worse than 100 m, or worse than the area's radius if larger).
++  const match = nearby.find(({site}) => accuracy <= punchAccuracyLimit(site));
+   return match ? {site:match.site.name} : {error:'Location accuracy is too low. Move closer to the workplace centre and try again.'};
+ }
+ 
+@@ -4825,14 +4828,16 @@ export async function handleRequest(req, res, punchBatch) {
+         return send(code,reply);
+       }
+       if(buffered){
+-        const id=body.punchId, capturedAt=body.capturedAt;
++        const id=body.punchId;
++        // A phone clock may run a little fast. Accept up to two minutes ahead and use server time instead.
++        const capturedAt=Number.isSafeInteger(body.capturedAt)&&body.capturedAt>at&&body.capturedAt<=at+120000?at:body.capturedAt;
+         const existing=next.punches.find(p=>p.staffId===employee.id&&p.punchId===id);
+         if(existing)return await finishPunch(200,{saved:true,punchTime:existing.time,receipt:{id,status:'accepted',receivedAt:existing.receivedAt}},'accepted','',true,existing);
+         const rejected=next.rejectedPunchAttempts?.find(p=>p.staffId===employee.id&&p.punchId===id);
+         if(rejected)return await finishPunch(200,{receipt:{id,status:'rejected',receivedAt:rejected.receivedAt,error:rejected.reason}},'rejected',rejected.reason,true,rejected);
+         // A captured event may sync after midnight. The mutation checks the shift and
+         // location at capture time; the age and ordering limits still apply to retries.
+-        if(!Number.isSafeInteger(capturedAt)||capturedAt<0||capturedAt>at+5000||at-capturedAt>86400000||
++        if(!Number.isSafeInteger(capturedAt)||capturedAt<0||capturedAt>at||at-capturedAt>86400000||
+            next.punches.some(p=>p.staffId===employee.id&&Date.parse(p.time)>capturedAt))
+           return await finishPunch(200,rejectedReceipt('Use an attendance correction for this punch.'),'rejected','Use an attendance correction for this punch.');
+         queuedPunch={id,capturedAt,receivedAt};
+diff --git a/tests/approved-stack-http.test.mjs b/tests/approved-stack-http.test.mjs
+index 0870717..01125ba 100644
+--- a/tests/approved-stack-http.test.mjs
++++ b/tests/approved-stack-http.test.mjs
+@@ -2949,7 +2949,7 @@ test('HTTP previous-day buffered attendance keeps its workday, is idempotent, an
+  assert.equal(row.date,yesterday);
+  assert.equal(Date.parse(row.time),capturedAt);
+  assert.deepEqual((await send(event)).receipt,first.receipt);
+- for(const [i,time] of [capturedAt-1,Date.now()+60000,Date.now()-86460000].entries()){
++ for(const [i,time] of [capturedAt-1,Date.now()+180000,Date.now()-86460000].entries()){
+    const result=await send({...event,punchId:'db9f7c40-05b5-4aac-8eb3-b71c1fff106'+i,capturedAt:time});
+    assert.equal(result.receipt.status,'rejected');
+  }
+diff --git a/tests/punch-audit-web.test.mjs b/tests/punch-audit-web.test.mjs
+index aa26ebb..34fb73d 100644
+--- a/tests/punch-audit-web.test.mjs
++++ b/tests/punch-audit-web.test.mjs
+@@ -44,7 +44,7 @@ test('each preflight exit reports its reason without changing punch feedback or
+     [{anywhere:false,locate:async()=>{throw {code:1}}},'blocked',/location access/i],
+     [{anywhere:false,locate:async()=>{throw {code:3}}},'blocked',/timed out/i],
+     [{anywhere:false,locate:async()=>{throw {code:2}}},'blocked',/unavailable/i],
+-    [{anywhere:false,locate:async()=>({coords:{latitude:24,longitude:46,accuracy:100}})},'blocked',/accuracy/i],
++    [{anywhere:false,locate:async()=>({coords:{latitude:24,longitude:46,accuracy:101}})},'blocked',/accuracy/i],
+     [{alreadyQueued:true},'blocked',/already/i],
+     [{enqueue:()=>{throw Error('quota')}},'failed',/save/i],
+     [{enqueue:undefined,send:async()=>{throw Error('network')}},'failed',/response/i],
+diff --git a/tests/punch-feedback.test.mjs b/tests/punch-feedback.test.mjs
+index 0e85251..88a9b96 100644
+--- a/tests/punch-feedback.test.mjs
++++ b/tests/punch-feedback.test.mjs
+@@ -163,3 +163,14 @@ test('outside-window buffered punches stop before location or storage', async ()
+   assert.deepEqual(x.messages,[{message:punchMessages.outside,tone:'error'}]);
+  }
+ });
++
++import {punchPositionError} from '../public/punch-feedback.js';
++test('a reading inside the area is accepted unless the phone reports accuracy worse than 100 m or the radius', () => {
++  const site = {latitude:24.7136,longitude:46.6753,radius:100}, north = m => 24.7136 + m / 111320;
++  assert.equal(punchPositionError([site],{latitude:north(60),longitude:46.6753,accuracy:50}),null);
++  assert.equal(punchPositionError([site],{latitude:north(0),longitude:46.6753,accuracy:100}),null);
++  assert.notEqual(punchPositionError([site],{latitude:north(0),longitude:46.6753,accuracy:101}),null);
++  assert.notEqual(punchPositionError([site],{latitude:north(101),longitude:46.6753,accuracy:3}),null);
++  assert.equal(punchPositionError([{...site,radius:30}],{latitude:north(0),longitude:46.6753,accuracy:35}),null);
++  assert.equal(punchPositionError([{...site,radius:300}],{latitude:north(250),longitude:46.6753,accuracy:250}),null);
++});

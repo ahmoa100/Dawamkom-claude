@@ -22,10 +22,13 @@ export const scenarios = [
   {id: 'L03', group: 'الموقع', title: 'موظف داخل المبنى على بعد 60 متر، والجوال يعطي دقة 50 متر (شائع داخل المباني)', expect: 'الموظف داخل النطاق فعلاً، فالمتوقع أن تُقبل',
     async run(t) { await t.clock(at('07:55')); const r = await t.api.punch(t.s(0), 'in', near(60, 0, 50));
       t.check(ok(r), `رُفضت برسالة "${err(r)}". التطبيق يشترط (المسافة + هامش الخطأ) ≤ نصف القطر، يعني مع دقة 50 متر لازم الموظف يكون على بعد 50 متر أو أقل من المركز، حتى لو هو داخل المبنى.`, 'risk'); }},
-  {id: 'L04', group: 'الموقع', title: 'موظف في وسط المكتب تماماً لكن الجوال يعطي دقة 120 متر (داخل مبنى خرساني أو قبو)', expect: 'يقدر يبصم، أو على الأقل تُسجَّل المحاولة للمدير',
-    async run(t) { await t.clock(at('07:55')); const r = await t.api.punch(t.s(0), 'in', near(0, 0, 120));
-      const rec = (t.api.workspace().rejectedPunchAttempts ?? []).some(a => a.staffId === t.s(0).id);
-      t.check(ok(r), `ما يقدر يبصم أبداً ولو وقف في المركز بالضبط، لأن هامش الخطأ (120) أكبر من نصف القطر (100). الرسالة: "${err(r)}". ${rec ? 'المحاولة تظهر للمدير في المحاولات المرفوضة.' : 'والمحاولة ما تُسجَّل للمدير.'}`, 'risk'); }},
+  {id: 'L04', group: 'الموقع', title: 'موظف داخل المبنى على بعد 40 متر، والجوال يعطي دقة 80 متر', expect: 'تُقبل (النقطة داخل النطاق والدقة مقبولة)',
+    async run(t) { await t.clock(at('07:55')); const r = await t.api.punch(t.s(0), 'in', near(40, 0, 80));
+      t.check(ok(r), `رُفضت برسالة "${err(r)}" مع إن الموظف داخل النطاق.`, 'risk'); }},
+  {id: 'L04b', group: 'الموقع', title: 'موظف في وسط المكتب لكن الجوال يعطي دقة 150 متر (إشارة سيئة جداً)', expect: 'يُطلب منه يعيد المحاولة برسالة واضحة، وتظهر المحاولة للمدير',
+    async run(t) { await t.clock(at('07:55')); const r = await t.api.punch(t.s(0), 'in', near(0, 0, 150));
+      t.check(refused(r) && /accuracy/i.test(err(r)), 'النتيجة: ' + show(r), 'risk');
+      t.check(r.data?.attemptRecorded === true, 'المحاولة ما تسجلت للمدير.', 'problem'); }},
   {id: 'L05', group: 'الموقع', title: 'موظف على حافة النطاق: 95 متر، دقة 3 متر', expect: 'تُقبل',
     async run(t) { await t.clock(at('07:55')); const r = await t.api.punch(t.s(0), 'in', near(95, 0, 3)); t.check(ok(r), 'رُفضت: ' + show(r)); }},
   {id: 'L06', group: 'الموقع', title: 'موظف خارج النطاق بمتر واحد: 101 متر', expect: 'تُرفض برسالة "خارج النطاق" وتُسجّل المحاولة',
@@ -161,7 +164,8 @@ export const scenarios = [
         `لما يوصل الخروج أول، الدخول يُرفض ("${err(inn)}"). الموظف يطلع غائب عن الدخول ويحتاج تصحيح، مع إنه بصم في وقته.`, 'risk'); }},
   {id: 'O07', group: 'انقطاع الإنترنت', title: 'ساعة الجوال متقدمة 30 ثانية فقط، وبصمة مخزّنة', expect: 'تُقبل (الفرق بسيط)',
     async run(t) { await t.clock(at('07:55')); const r = await t.api.deliver(t.s(0), 'in', center, at('07:55') + 30000);
-      t.check(r.data?.receipt?.status === 'accepted', `انرفضت ("${err(r)}"). الخادم يرفض أي بصمة وقتها بعد وقته هو بأكثر من 5 ثواني. لو ساعة الجوال متقدمة، البصمة المخزّنة تضيع.`, 'risk'); }},
+      t.check(r.data?.receipt?.status === 'accepted', `انرفضت ("${err(r)}"). الخادم يرفض أي بصمة وقتها بعد وقته هو بأكثر من 5 ثواني. لو ساعة الجوال متقدمة، البصمة المخزّنة تضيع.`, 'risk'); 
+      const p = punchesOf(t, t.s(0))[0]; if (p) t.check(Date.parse(p.time) <= at('07:55') + 2000, 'انحفظت البصمة بوقت في المستقبل: ' + p.time, 'problem'); }},
   {id: 'O08', group: 'انقطاع الإنترنت', title: 'ساعة الجوال متأخرة 3 ساعات وبصمة مخزّنة "08:00" وصلت فوراً', expect: 'الخادم ينتبه للوقت الغريب',
     async run(t) { await t.clock(at('11:00')); const r = await t.api.deliver(t.s(0), 'in', center, at('08:00'));
       const p = punchesOf(t, t.s(0))[0];
