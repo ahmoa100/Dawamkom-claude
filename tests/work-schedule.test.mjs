@@ -21,14 +21,16 @@ test('multiple sessions accumulate and may be opened again without a cooldown',(
  assert.equal(punchTiming([window],at('20:01'),'in',null,punches.at(-1)).allowed,true);
  assert.equal(punchTiming([window],at('19:01'),'out',bounds.start,punches.at(-2)).allowed,true);
 });
-test('late closure is permitted but counts no time beyond the original window',()=>{
+test('new checkouts stop at the cutoff while older valid records retain their capped duration',()=>{
  const punches=[punch('in','21:00'),punch('out','23:00')];
- assert.equal(punchTiming([window],at('23:00'),'out',bounds.start,punches[0]).allowed,true);
+ assert.equal(punchTiming([window],at('22:00')-1,'out',bounds.start,punches[0]).allowed,true);
+ assert.equal(punchTiming([window],at('22:00'),'out',bounds.start,punches[0]).allowed,false);
  assert.equal(flexibleDayTotals(punches,day,at('23:00'),bounds).completedMilliseconds,3600000);
 });
-test('active elapsed time is capped at the end of the window',()=>{
+test('an open flexible session stops contributing elapsed time after the window',()=>{
  const totals=flexibleDayTotals([punch('in','21:00')],day,at('23:00'),bounds);
- assert.equal(totals.activeUntil,at('22:00'));assert.equal(totals.activeSince,at('21:00'));
+ assert.equal(totals.activeUntil,at('22:00'));assert.equal(totals.activeSince,null);
+ assert.equal(totals.completedMilliseconds,0);
 });
 test('overnight windows accumulate against their assigned shift',()=>{
  const night=periodBounds({kind:'flexible',start:'21:00',end:'03:00'},day);
@@ -42,24 +44,29 @@ test('existing flexible periods without a window keep their legacy all-day behav
 
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { approvedAttendanceLeaves, approvedEarlyDepartureStarts } from '../public/ux-model.js';
+import { attendanceReader } from '../public/ux-model.js';
+import { periodOnDay as reportPeriodOnDay } from '../public/work-schedule.js';
 const appSource=readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
 const reportSource=appSource.slice(appSource.indexOf('function attendanceReportSummary('),appSource.indexOf('function mountAttendanceReport('));
 function flexibleReport(sessions, followUp=false){
  const day='2026-11-17', bounds=periodBounds(period,day);
  const punches=sessions.flatMap(([arrival,departure])=>['in','out'].map((kind,index)=>({staffId:'staff',kind,date:day,time:day+'T'+[arrival,departure][index]+':00+03:00',shiftStart:bounds.start,shiftEnd:bounds.end,flexible:true})));
  class ReportDate extends Date { static now(){return Date.parse('2026-11-19T20:00:00Z');} }
- const context={dateFormatter,state:{today:'2026-11-18',staff:[{id:'staff',name:'Test'}],workPeriods:[{...period,id:'flex'}],punches,requests:[],leaveTypes:[]},Date:ReportDate,Intl,Map,Set,Math,language:'en',periodBounds,effectivePeriodIds:()=>['flex'],isFlexiblePeriod:p=>p.kind==='flexible',isScheduleRestDay:()=>false,esc:x=>String(x??''),t:x=>x,staffName:p=>p.name,table:(headers,rows)=>rows};
+ const context={attendanceReader,dateFormatter,approvedAttendanceLeaves,approvedEarlyDepartureStarts,periodOnDay:reportPeriodOnDay,state:{workSchedule:{days:[0,1,2,3,4,5,6]},today:'2026-11-18',staff:[{id:'staff',name:'Test',periodIds:['flex']}],workPeriods:[{...period,id:'flex'}],punches,requests:[],leaveTypes:[]},Date:ReportDate,Intl,Map,Set,Math,language:'en',periodBounds,effectivePeriodIds:()=>['flex'],isFlexiblePeriod:p=>p.kind==='flexible',isScheduleRestDay:()=>false,esc:x=>String(x??''),t:x=>x,staffName:p=>p.name,table:(headers,rows)=>rows};
  vm.createContext(context);vm.runInContext(reportSource,context);
  return context.attendanceReportSummary(new Set(['staff']),Date.parse(day),Date.parse(day),followUp)[0];
 }
 test('report marks a flexible day short when four of eight required hours were completed',()=>{
  const sessions=[['09:00','11:00'],['13:00','14:00'],['19:00','20:00']];
  const summary=flexibleReport(sessions);assert.equal(summary[2],'<bdi>4:00</bdi>');assert.equal(summary[10],0);
+ assert.equal(summary[8],0);assert.equal(summary[11],1);
  assert.match(flexibleReport(sessions,true)[2],/Hours shortfall/);
 });
 test('report counts eight accumulated hours and caps late checkout at the window end',()=>{
  const sessions=[['09:00','11:00'],['13:00','16:00'],['19:00','23:00']];
  const summary=flexibleReport(sessions);assert.equal(summary[2],'<bdi>8:00</bdi>');assert.equal(summary[10],1);
+ assert.equal(summary[8],0);assert.equal(summary[11],0);
  assert.match(flexibleReport(sessions,true)[2],/>Present</);
 });
 

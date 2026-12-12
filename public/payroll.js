@@ -1,8 +1,16 @@
+import {beginSaveControl} from './background-save.js';
+import {runReportJob} from './report-files.js';
 import {dateText,dateFormatter} from './date-format.js';
 import { normalizeSearch } from './ux-model.js';
 import { readPageFilter, writePageFilter, actionError } from './ux.js';
-import { payrollBanks, payrollCategories, payrollEntries, payrollExportEntries, payrollMonths, payrollTotals, payrollMonthBounds, payrollMoney, gosiRates } from './payroll-model.js';
+import { payrollBanks, payrollCategories, payrollEntries, payrollExportEntries, payrollMonths, payrollTotals, payrollMonthBounds, nextPayrollMonth, payrollMoney, gosiRates, activePayrollAdjustment, resolvedPayrollAbsenceIds } from './payroll-model.js';
 let selectedEmployee = null;
+let revealedPayrollPage = '';
+const payrollPage = () => location.pathname + location.hash;
+const balanceEye = '<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
+const payrollEye = label => '<button type="button" class="button secondary compact" data-payroll-eye aria-label="'+label+'" aria-pressed="false">'+balanceEye+'</button>';
+const supportRows = (run, branch) => Object.entries(run?.employmentSupport ?? {}).filter(([id]) => !branch || branch===id).flatMap(([,invoice]) => invoice.rows);
+
 const expandedPayrollGroups=new Set();
 const payrollPreference=key=>location.pathname+':payroll:'+key;
 const payrollBranch=state=>{
@@ -25,20 +33,30 @@ export function payrollMarkup({state,language,esc}) {
   const rows=payrollMonths(state).map(value=>{
    const run=state.payrollRuns?.find(item=>item.month===value), status=run?.status??'NotPrepared';
    const bounds=payrollMonthBounds(value);
-   const total=run?payrollMoney(run.entries.reduce((sum,entry)=>sum+payrollTotals(entry).net,0)):null;
+   const total=run?run.managerListNet??payrollMoney(run.entries.reduce((sum,entry)=>sum+payrollTotals(entry).net,0)):null;
    const label=L(status==='Approved'?'معتمد':status==='Draft'?'تحت الإنشاء':'غير مُعد',status==='Approved'?'Approved':status==='Draft'?'Draft':'Not prepared');
-   return '<tr tabindex="0" aria-label="'+esc(L('فتح مسير ','Open payroll for ')+monthLabel(value,language))+'" data-payroll-month-status="'+status+'"'+(monthStatusFilter!=='all'&&monthStatusFilter!==status?' hidden':'')+'><td><button type="button" class="period-name" data-open-payroll="'+value+'">'+esc(monthLabel(value,language))+'</button><small class="hint payroll-month-range"><bdi>'+esc(dateLabel(bounds.start))+'</bdi> — <bdi>'+esc(dateLabel(bounds.end))+'</bdi></small></td><td><span class="badge '+(status==='Approved'?'green':status==='Draft'?'amber':'')+'">'+label+'</span>'+(run?.approvedAt?'<small class="hint">'+L('بواسطة مسؤول الحساب','By the account administrator')+'</small>':'')+'</td><td>'+esc(run?.deductionDate?dateLabel(run.deductionDate):'—')+'</td><td><bdi>'+(total===null?'—':number(total))+'</bdi></td></tr>';
+   return '<tr tabindex="0" aria-label="'+esc(L('فتح مسير ','Open payroll for ')+monthLabel(value,language))+'" data-payroll-month-status="'+status+'"'+(monthStatusFilter!=='all'&&monthStatusFilter!==status?' hidden':'')+'><td><button type="button" class="period-name" data-open-payroll="'+value+'">'+esc(monthLabel(value,language))+'</button><small class="hint payroll-month-range"><bdi>'+esc(dateLabel(bounds.start))+'</bdi> — <bdi>'+esc(dateLabel(bounds.end))+'</bdi></small></td><td><span class="badge '+(status==='Approved'?'green':status==='Draft'?'amber':'')+'">'+label+'</span>'+(run?.approvedAt?'<small class="hint">'+(run.approvedBy==='account-administrator'?L('بواسطة مسؤول الحساب','By the account administrator'):L('بواسطة معتمد المسير','By the payroll approver'))+'</small>':'')+'</td><td>'+esc(run?.deductionDate?dateLabel(run.deductionDate):'—')+'</td><td><bdi>'+(total===null?'—':number(total))+'</bdi></td></tr>';
   }).join('');
-  return '<h1>'+L('مسير الرواتب','Payroll')+'</h1><section class="card"><div class="payroll-heading"><h2>'+L('كل كشوف الرواتب','All payroll statements')+'</h2><label class="payroll-month-filter">'+L('المرشحات','Filters')+'<select id="payroll-month-status">'+[['all',L('كل الحالات','All statuses')],['NotPrepared',L('غير مُعد','Not prepared')],['Draft',L('تحت الإنشاء','Draft')],['Approved',L('معتمد','Approved')]].map(([key,label])=>'<option value="'+key+'"'+(readPageFilter('payroll-month-status','all')===key?' selected':'')+'>'+label+'</option>').join('')+'</select></label></div><div class="table-wrap payroll-months-wrap"><table class="payroll-months-table"><thead><tr>'+[L('الشهر','Month'),L('الحالة','Status'),L('يوم استقطاع الرواتب','Payroll deduction date'),L('الإجمالي','Total')].map(label=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div><p class="hint" id="payroll-month-filter-empty" hidden>'+L('لا يوجد','No results')+'</p></section>';
+  return '<header class="stitch-page-header"><div class="stitch-heading"><h1>'+L('مسير الرواتب','Payroll')+'</h1></div>'+payrollEye(L('إظهار المبالغ','Show amounts'))+'</header><section class="card"><div class="payroll-heading"><h2>'+L('كل كشوف الرواتب','All payroll statements')+'</h2><label class="payroll-month-filter">'+L('المرشحات','Filters')+'<select id="payroll-month-status">'+[['all',L('كل الحالات','All statuses')],['NotPrepared',L('غير مُعد','Not prepared')],['Draft',L('تحت الإنشاء','Draft')],['Approved',L('معتمد','Approved')]].map(([key,label])=>'<option value="'+key+'"'+(readPageFilter('payroll-month-status','all')===key?' selected':'')+'>'+label+'</option>').join('')+'</select></label></div><div class="table-wrap payroll-months-wrap"><table class="payroll-months-table"><thead><tr>'+[L('الشهر','Month'),L('الحالة','Status'),L('يوم استقطاع الرواتب','Payroll deduction date'),L('الإجمالي','Total')].map(label=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div><p class="hint" id="payroll-month-filter-empty" hidden>'+L('لا يوجد','No results')+'</p></section>';
  }
  const run=state.payrollRuns?.find(item=>item.month===month), entries=visiblePayrollEntries(state,month), locked=run?.status==='Approved';
  const branch=payrollBranch(state);
- const controls='<div class="actions payroll-heading"><label>'+L('الفرع','Branch')+
+ const controls='<label class="payroll-branch-control">'+L('الفرع','Branch')+
   '<select id="payroll-branch"><option value="">'+L('كل الفروع','All branches')+'</option>'+
   (state.locations??[]).map(location=>'<option value="'+esc(location.id)+'"'+(location.id===branch?' selected':'')+'>'+esc(location.name)+'</option>').join('')+
-  '</select></label></div>';
+  '</select></label>';
  const sums=entries.reduce((sum,entry)=>{const values=payrollTotals(entry);for(const key of Object.keys(sum))sum[key]=payrollMoney(sum[key]+values[key]);return sum;},{gross:0,additions:0,deductions:0,net:0});
- const categoryCell=(entry,category)=>{const amount=payrollMoney((entry.adjustments??[]).filter(item=>!item.removedAt&&item.category===category[0]).reduce((sum,item)=>sum+item.amount,0));return '<span class="payroll-cell-actions"><button type="button" class="payroll-cell-add" data-payroll-adjust="'+category[0]+'" data-staff="'+esc(entry.staffId)+'"'+(locked?' disabled':'')+' aria-label="'+esc(L('إضافة: ','Add: ')+labelFor(category,language)+' — '+(entry.nameEn||'—'))+'"><span aria-hidden="true">+</span></button>'+(amount>0?'<button type="button" class="period-name" data-payroll-person="'+esc(entry.staffId)+'" data-payroll-adjustments aria-label="'+esc(L('عرض البنود: ','View adjustments: ')+labelFor(category,language)+' — '+number(amount))+'"><bdi>'+number(amount)+'</bdi></button>':'<bdi>'+number(amount)+'</bdi>')+'</span>';};
+ const support = payrollMoney(Object.entries(run?.employmentSupport??{}).filter(([id])=>!branch||id===branch).reduce((total,[,invoice])=>total+(invoice.received??invoice.rows.reduce((sum,row)=>sum+row.amount,0)),0));
+ const afterSupport = payrollMoney(sums.net-support);
+ const supportShare = sums.net > 0 ? Math.min(100, support / sums.net * 100) : 0;
+ const eye = payrollEye(L('إظهار المبالغ','Show amounts'));
+ const months=payrollMonths(state), monthIndex=months.indexOf(month);
+ const monthArrow=(target,label,arrow)=>'<button type="button" class="button secondary compact" dir="ltr" aria-label="'+label+'" '+(target?'data-open-payroll="'+target+'"':'disabled')+'>'+arrow+'</button>';
+ const monthNavigator='<nav class="payroll-month-nav month-navigation" aria-label="'+L('التنقل بين أشهر المسير','Navigate payroll months')+'">'+
+  monthArrow(monthIndex>=0?months[monthIndex+1]:null,L('الشهر السابق','Previous month'),ar?'›':'‹')+
+  '<span'+(month===state.today.slice(0,7)?' class="payroll-month-latest" aria-current="date"':'')+'>'+esc(monthLabel(month,language))+'</span>'+
+  monthArrow(monthIndex>0?months[monthIndex-1]:null,L('الشهر التالي','Next month'),ar?'‹':'›')+'</nav>';
+ const categoryCell=(entry,category)=>{const amount=payrollMoney((entry.adjustments??[]).filter(item=>activePayrollAdjustment(item)&&item.category===category[0]).reduce((sum,item)=>sum+item.amount,0));return '<span class="payroll-cell-actions"><button type="button" class="payroll-cell-add" data-payroll-adjust="'+category[0]+'" data-staff="'+esc(entry.staffId)+'"'+(locked?' disabled':'')+' aria-label="'+esc(L('إضافة: ','Add: ')+labelFor(category,language)+' — '+(entry.nameEn||'—'))+'"><span aria-hidden="true">+</span></button>'+(amount>0?'<button type="button" class="period-name" data-payroll-person="'+esc(entry.staffId)+'" data-payroll-adjustments aria-label="'+esc(L('عرض البنود: ','View adjustments: ')+labelFor(category,language)+' — '+number(amount))+'"><bdi>'+number(amount)+'</bdi></button>':'<bdi>'+number(amount)+'</bdi>')+'</span>';};
  const add=payrollCategories.filter(item=>item[1]==='addition'),ded=payrollCategories.filter(item=>item[1]==='deduction');
  const headers=[L('رقم الموظف','Employee number'),L('اسم الموظف','Employee name'),L('الراتب الأساسي','Basic salary'),L('بدل سكن','Housing allowance'),L('أخرى','Other allowances'),L('إجمالي الراتب','Gross salary'),...add.map(item=>labelFor(item,language)),L('إجمالي الإضافات','Total additions'),L('التأمينات الاجتماعية','Social insurance'),...ded.map(item=>labelFor(item,language)),L('إجمالي الخصومات','Total deductions'),L('صافي الراتب','Net salary')];
  const salaries=new Map(state.staff.map(person=>[person.id,person.salary]));
@@ -46,12 +64,16 @@ export function payrollMarkup({state,language,esc}) {
   const differs=typeof profileAmount==='number'&&Number.isFinite(profileAmount)&&payrollMoney(profileAmount)!==payrollMoney(amount);
   return '<td><bdi>'+number(amount)+'</bdi>'+(differs?'<div class="hint">'+L('في ملف الموظف','In employee profile')+' <bdi>'+number(profileAmount)+'</bdi></div>':'')+'</td>';
  };
- const rows=entries.map(entry=>{const totals=payrollTotals(entry),salary=salaries.get(entry.staffId);const name=entry.nameEn||'—';return '<tr data-payroll-row="'+esc((name+' '+entry.employeeNumber).toLowerCase())+'"><td>'+esc(entry.employeeNumber||'—')+'</td><td class="payroll-staff-cell"><button type="button" class="period-name" data-payroll-person="'+esc(entry.staffId)+'">'+esc(name)+'</button></td>'+salaryCell(entry.base,salary?.monthlyBase)+salaryCell(entry.housing,salary?.monthlyHousing)+salaryCell(entry.other,salary?.monthlyAllowances)+'<td><bdi>'+number(totals.gross)+'</bdi></td>'+add.map(category=>'<td class="payroll-addition">'+categoryCell(entry,category)+'</td>').join('')+'<td class="payroll-addition"><bdi>'+number(totals.additions)+'</bdi></td><td class="payroll-deduction"><button type="button" class="period-name" data-payroll-insurance="'+esc(entry.staffId)+'"><bdi>'+(entry.insuranceNeedsSetup?L('استكمال بيانات التأمينات','Complete GOSI settings'):number(totals.insurance))+'</bdi></button></td>'+ded.map(category=>'<td class="payroll-deduction">'+categoryCell(entry,category)+'</td>').join('')+'<td class="payroll-deduction"><bdi>'+number(totals.deductions)+'</bdi></td><td><strong><bdi>'+number(totals.net)+'</bdi></strong></td></tr>';}).join('');
- return '<a class="settings-back" href="#payroll">'+L('العودة إلى الأشهر','Back to months')+'</a><div class="payroll-heading"><div><h1>'+L('ملخص المسير','Payroll summary')+'</h1><p>'+esc(monthLabel(month,language))+' · '+L(locked?'معتمد':'قيد الإعداد',locked?'Approved':'Draft')+'</p></div><div class="actions">'+(state.isCompanyOwner&&!locked&&entries.length?'<button class="button primary" id="approve-payroll">'+L('اعتماد المسير','Approve payroll')+'</button>':'')+'<button type="button" class="button secondary" id="payroll-bank" aria-label="'+L('اختيار البنك','Choose bank')+'">▣ '+esc(payrollBanks.some(([id])=>id===run?.bank?.id)?(ar?run.bank.name:run.bank.nameEn):L('اختيار البنك','Choose bank'))+'</button><details class="report-export"><summary class="button secondary">'+L('تصدير','Export')+' ⇩</summary><div class="report-export-options"><button type="button" data-payroll-export="bank">'+L('Excel — قالب البنك','Excel — Bank template')+'</button><button type="button" data-payroll-export="xlsx">'+L('كشف المراجعة (Excel)','Review statement (Excel)')+'</button><button type="button" data-payroll-export="pdf">PDF</button>'+(run?.bank?.id==='snb'?'':'<button type="button" data-payroll-export="csv">CSV</button>')+'</div></details></div></div>'+
- controls+'<div class="payroll-summary">'+[['gross',L('إجمالي الرواتب','Gross salaries')],['additions',L('إجمالي الإضافات','Total additions')],['deductions',L('إجمالي الخصومات','Total deductions')],['net',L('صافي الرواتب','Net salaries')]].map(([key,title])=>'<section class="card '+(key==='additions'?'payroll-positive':key==='deductions'?'payroll-negative':'')+'"><h2>'+title+'</h2><strong><bdi>'+number(sums[key])+'</bdi> '+L('ر.س','SAR')+'</strong></section>').join('')+'</div>'+
- '<section class="card"><div class="payroll-heading"><h2>'+L('الإضافات والخصومات','Additions and deductions')+'</h2><input id="payroll-search" type="search" placeholder="'+L('ابحث باسم الموظف أو رقمه','Search by employee name or number')+'" aria-label="'+L('بحث الموظفين','Search employees')+'"></div><p class="hint">'+L('يُحسب خصم التأمينات تلقائيًا من تاريخ أول اشتراك المعتمد كتاريخ البداية والراتب المسجل، مع أولوية بيانات التأمينات المحددة يدويًا. يُستثنى تمهير. تُسجّل الإضافات والخصومات يدويًا لهذا الشهر.','Insurance uses the confirmed first-enrollment joining date and registered salary, with explicit GOSI settings taking priority. Tamheer is exempt. Adjustments apply to this month.')+'</p>'+
+ const rows=entries.map(entry=>{const totals=payrollTotals(entry),salary=salaries.get(entry.staffId);const name=(ar?entry.name:entry.nameEn)||entry.nameEn||entry.name||'—';return '<tr data-payroll-row="'+esc(([name,entry.nameEn,entry.name,entry.employeeNumber].filter(Boolean).join(' ')).toLowerCase())+'"><td>'+esc(entry.employeeNumber||'—')+'</td><td class="payroll-staff-cell"><button type="button" class="period-name" data-payroll-person="'+esc(entry.staffId)+'">'+esc(name)+'</button></td>'+salaryCell(entry.base,salary?.monthlyBase)+salaryCell(entry.housing,salary?.monthlyHousing)+salaryCell(entry.other,salary?.monthlyAllowances)+'<td><bdi>'+number(totals.gross)+'</bdi></td>'+add.map(category=>'<td class="payroll-addition">'+categoryCell(entry,category)+'</td>').join('')+'<td class="payroll-addition"><bdi>'+number(totals.additions)+'</bdi></td><td class="payroll-deduction"><button type="button" class="period-name" data-payroll-insurance="'+esc(entry.staffId)+'"><bdi>'+(entry.insuranceNeedsSetup?L('استكمال بيانات التأمينات','Complete GOSI settings'):number(totals.insurance))+'</bdi></button></td>'+ded.map(category=>'<td class="payroll-deduction">'+categoryCell(entry,category)+'</td>').join('')+'<td class="payroll-deduction"><bdi>'+number(totals.deductions)+'</bdi></td><td><strong><bdi>'+number(totals.net)+'</bdi></strong></td></tr>';}).join('');
+ return '<a class="settings-back" href="#payroll">'+L('العودة إلى الأشهر','Back to months')+'</a><div class="payroll-heading payroll-summary-header"><div class="payroll-period-heading"><h1>'+L('ملخص المسير','Payroll summary')+'</h1><span class="badge '+(locked?'green':'amber')+'">'+L(locked?'معتمد':'قيد الإعداد',locked?'Approved':'Draft')+'</span></div>'+monthNavigator+'<div class="actions payroll-summary-actions">'+eye+((state.isCompanyOwner||run?.canApprove)&&!locked&&month<=state.today.slice(0,7)&&run?.entries.length?'<button class="button primary" id="approve-payroll">'+L('اعتماد المسير','Approve payroll')+'</button>':'')+'<details class="report-export payroll-review-export"><summary class="button secondary">'+L('تصدير كشف المراجعة','Export review statement')+' ⇩</summary><div class="report-export-options"><button type="button" data-payroll-export="xlsx">Excel</button><button type="button" data-payroll-export="pdf">PDF</button><button type="button" data-payroll-export="csv">CSV</button></div></details><details class="report-export payroll-bank-export"><summary class="button primary">'+L('تصدير ملف البنك','Export bank file')+' ⇩</summary><div class="report-export-options">'+payrollBanks.map(([id,arabic,english])=>'<button type="button" data-payroll-export="bank" data-payroll-bank="'+esc(id)+'">'+esc(ar?arabic:english)+'</button>').join('')+'</div></details></div></div>'+
+ '<div class="payroll-summary payroll-summary-support">'+[['net',L('صافي الرواتب','Net salaries')],['gross',L('إجمالي الرواتب','Gross salaries')],['additions',L('إجمالي الإضافات','Total additions')],['deductions',L('إجمالي الخصومات','Total deductions')]].map(([key,title])=>'<section class="card '+(key==='additions'?'payroll-positive':key==='deductions'?'payroll-negative':key==='net'?'payroll-net-summary':'')+'"><h2>'+title+'</h2><strong><bdi>'+number(sums[key])+'</bdi> '+L('ر.س','SAR')+'</strong></section>').join('')+
+ '<section class="card payroll-support-card"><h2>'+L('دعم التوظيف','Employment support')+'</h2>'+((state.isCompanyOwner||state.canEditPayroll)&&state.locations?.length?'<button type="button" class="button secondary compact" id="payroll-received" aria-label="'+L('تعديل مبلغ الدعم المستلم','Edit received support')+'">+</button>':'')+'<strong><bdi>'+number(support)+'</bdi> '+L('ر.س','SAR')+'</strong>'+
+ (state.isCompanyOwner?'<button type="button" class="button secondary compact" id="payroll-support">'+L('تسجيل فاتورة الدعم','Record support invoice')+'</button>':'')+'</section>'+
+ '<section class="card"><h2>'+L('إجمالي الرواتب بعد الدعم','Payroll after support')+'</h2><div class="payroll-support-total"><span class="payroll-support-pie" role="img" aria-label="'+L('حصة الدعم من صافي الرواتب','Support share of net payroll')+'" style="--support-share:'+supportShare+'%"></span><strong><bdi>'+number(afterSupport)+'</bdi> '+L('ر.س','SAR')+'</strong></div></section></div>'+
+
+ '<section class="card"><div class="payroll-heading payroll-table-toolbar"><h2>'+L('تفاصيل الموظفين','Employee details')+ '</h2><div class="payroll-table-filters"><output id="payroll-result-count" aria-live="polite"></output>'+controls+'<input id="payroll-search" type="search" placeholder="'+L('ابحث باسم الموظف أو رقمه','Search by employee name or number')+'" aria-label="'+L('بحث الموظفين','Search employees')+'"></div></div>'+
  (locked?'<p class="hint">'+L('المسير معتمد ومقفل للتعديل.','Approved payroll is locked.')+'</p>':'')+
- (entries.length?'<div class="table-wrap payroll-table-wrap"><table class="payroll-table"><thead><tr><th colspan="2">'+L('معلومات الموظف','Employee details')+'</th><th colspan="4">'+L('الراتب والبدلات','Salary and allowances')+'</th><th class="payroll-addition" colspan="'+(add.length+1)+'">'+L('الإضافات','Additions')+'</th><th class="payroll-deduction" colspan="'+(ded.length+2)+'">'+L('الخصومات','Deductions')+'</th><th>'+L('معلومات الدفع','Payment details')+'</th></tr><tr>'+headers.map(title=>'<th>'+esc(title)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty">'+L('لا يوجد موظفون لهذا الشهر.','No employees in this month.')+'</p>')+'</section>'+
+ (entries.length?'<div class="table-wrap payroll-table-wrap"><table class="payroll-table"><thead><tr><th colspan="2">'+L('معلومات الموظف','Employee details')+'</th><th colspan="4">'+L('الراتب والبدلات','Salary and allowances')+'</th><th class="payroll-addition" colspan="'+(add.length+1)+'">'+L('الإضافات','Additions')+'</th><th class="payroll-deduction" colspan="'+(ded.length+2)+'">'+L('الخصومات','Deductions')+'</th><th>'+L('معلومات الدفع','Payment details')+'</th></tr><tr>'+headers.map(title=>'<th>'+esc(title)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div><p class="empty" id="payroll-search-empty" hidden>'+L('لا يوجد موظفون يطابقون البحث.','No staff match this search.')+'</p>':'<p class="empty">'+L('لا يوجد موظفون لهذا الشهر.','No employees in this month.')+'</p>')+'</section>'+
  '<p class="hint">'+L('اختر قالب البنك لتصدير نموذج الأهلي أو الجزيرة، أو Excel وPDF وCSV للكشف العام.','Choose Bank template for SNB or AlJazira, or Excel, PDF and CSV for a general statement.')+'</p><dialog id="payroll-dialog" class="catalog-dialog"></dialog>'+drawer(entries.find(entry=>entry.staffId===selectedEmployee),locked,language,esc,state);
 }
 function drawer(entry,locked,language,esc,state) {
@@ -60,12 +82,26 @@ function drawer(entry,locked,language,esc,state) {
  const nationality=state.staff.find(person=>person.id===entry.staffId)?.nationality;
  const showInsurance=!nationality||nationality==='SA';
  const items=(entry.adjustments??[]).filter(item=>!item.removedAt);
- return '<dialog class="payroll-drawer" id="payroll-person-dialog"><header><div><h2>'+esc(entry.nameEn||'—')+'</h2><p>'+L('الرقم الوظيفي: ','Employee number: ')+esc(entry.employeeNumber||'—')+'</p><button type="button" class="button secondary compact" data-payroll-payment="'+esc(entry.staffId)+'">'+L('بيانات الدفع','Payment details')+'</button></div><button type="button" class="button secondary compact" data-close-payroll-person aria-label="'+L('إغلاق','Close')+'">×</button></header><section class="card"><h3>'+L('صافي الراتب','Net salary')+'</h3><strong class="payroll-net">'+number(total.net)+' '+L('ر.س','SAR')+'</strong><dl class="payroll-details">'+[[L('الأجور والبدلات','Salary and allowances'),total.gross],[L('إجمالي الإضافات','Total additions'),total.additions],[L('إجمالي المستقطعات','Total deductions'),total.deductions]].map(([label,value])=>'<div><dt>'+label+'</dt><dd><bdi>'+number(value)+'</bdi></dd></div>').join('')+'</dl></section><section class="card"><h3>'+L('الأجور والبدلات','Salary and allowances')+'</h3>'+[['base',L('الراتب الأساسي','Basic salary')],['housing',L('بدل سكن','Housing allowance')],['other',L('أخرى','Other allowances')]].map(([key,label])=>'<button type="button" class="payroll-detail-line" data-payroll-salary="'+esc(entry.staffId)+'"><span>'+label+'</span><bdi>'+number(entry[key])+'</bdi><span>‹</span></button>').join('')+'</section><section class="card" data-payroll-adjustment-list><h3>'+L('الإضافات والخصومات','Additions and deductions')+'</h3>'+(!locked?'<label>'+L('إضافة أو خصم جديد','New addition or deduction')+'<select data-adjustment-category="'+esc(entry.staffId)+'"><option value="">'+L('اختر التصنيف','Choose category')+'</option>'+payrollCategories.map(category=>'<option value="'+category[0]+'">'+esc(labelFor(category,language))+'</option>').join('')+'</select></label>':'')+(showInsurance?'<button type="button" class="payroll-detail-line" data-payroll-insurance="'+esc(entry.staffId)+'"><span>'+L('التأمينات الاجتماعية','Social insurance')+'</span><bdi class="payroll-negative">'+number(total.insurance)+'</bdi><span>‹</span></button>':'')+items.map(item=>'<div class="payroll-adjustment-item"><strong>'+esc(labelFor(payrollCategories.find(category=>category[0]===item.category),language))+' · <bdi>'+number(item.amount)+'</bdi></strong><p>'+esc(item.description)+'</p>'+(item.attachment?'<a href="'+(location.pathname.startsWith('/company/')?location.pathname.replace(/\/$/,''):'')+'/api/payroll-attachment?month='+monthFromRoute()+'&staffId='+encodeURIComponent(entry.staffId)+'&id='+encodeURIComponent(item.id)+'">'+esc(item.attachment.name)+'</a>':'')+(!locked&&!item.system?'<div class="actions"><button class="button secondary compact" type="button" data-edit-payroll-adjustment="'+esc(item.id)+'" data-staff="'+esc(entry.staffId)+'">'+L('تعديل','Edit')+'</button><button class="button secondary compact" type="button" data-remove-payroll-adjustment="'+esc(item.id)+'" data-staff="'+esc(entry.staffId)+'">'+L('حذف','Remove')+'</button></div>':'')+'</div>').join('')+'</section></dialog>';
+ return '<dialog class="payroll-drawer" id="payroll-person-dialog"><header><div><h2>'+esc(entry.nameEn||'—')+'</h2><p>'+L('الرقم الوظيفي: ','Employee number: ')+esc(entry.employeeNumber||'—')+'</p><button type="button" class="button secondary compact" data-payroll-payment="'+esc(entry.staffId)+'">'+L('بيانات الدفع','Payment details')+'</button></div><button type="button" class="button secondary compact" data-close-payroll-person aria-label="'+L('إغلاق','Close')+'">×</button></header><section class="card"><h3>'+L('صافي الراتب','Net salary')+'</h3><strong class="payroll-net">'+number(total.net)+' '+L('ر.س','SAR')+'</strong><dl class="payroll-details">'+[[L('الأجور والبدلات','Salary and allowances'),total.gross],[L('إجمالي الإضافات','Total additions'),total.additions],[L('إجمالي المستقطعات','Total deductions'),total.deductions]].map(([label,value])=>'<div><dt>'+label+'</dt><dd><bdi>'+number(value)+'</bdi></dd></div>').join('')+'</dl></section><section class="card"><h3>'+L('الأجور والبدلات','Salary and allowances')+'</h3>'+[['base',L('الراتب الأساسي','Basic salary')],['housing',L('بدل سكن','Housing allowance')],['other',L('أخرى','Other allowances')]].map(([key,label])=>'<button type="button" class="payroll-detail-line" data-payroll-salary="'+esc(entry.staffId)+'"><span>'+label+'</span><bdi>'+number(entry[key])+'</bdi><span>‹</span></button>').join('')+'</section><section class="card"><h3>'+L('الإضافات والخصومات','Additions and deductions')+'</h3>'+(!locked?'<label>'+L('إضافة أو خصم جديد','New addition or deduction')+'<select data-adjustment-category="'+esc(entry.staffId)+'"><option value="">'+L('اختر التصنيف','Choose category')+'</option>'+payrollCategories.map(category=>'<option value="'+category[0]+'">'+esc(labelFor(category,language))+'</option>').join('')+'</select></label>':'')+(showInsurance?'<button type="button" class="payroll-detail-line" data-payroll-insurance="'+esc(entry.staffId)+'"><span>'+L('التأمينات الاجتماعية','Social insurance')+'</span><bdi class="payroll-negative">'+number(total.insurance)+'</bdi><span>‹</span></button>':'')+items.map(item=>'<div class="payroll-adjustment-item"><strong>'+esc(labelFor(payrollCategories.find(category=>category[0]===item.category),language))+' · <bdi>'+number(item.amount)+'</bdi></strong><p>'+esc(item.description)+'</p>'+(item.attendanceDate?'<small class="hint">'+esc(dateText(item.attendanceDate))+(item.absenceResolved?' · '+L('مستبعد بعد تحديث الحضور','Excluded after attendance update'):'')+'</small>':'')+(item.attachment?'<a href="'+(location.pathname.startsWith('/company/')?location.pathname.replace(/\/$/,''):'')+'/api/payroll-attachment?month='+monthFromRoute()+'&staffId='+encodeURIComponent(entry.staffId)+'&id='+encodeURIComponent(item.id)+'">'+esc(item.attachment.name)+'</a>':'')+(!locked&&!item.system?'<button class="button secondary compact" type="button" data-edit-payroll-adjustment="'+esc(item.id)+'" data-staff="'+esc(entry.staffId)+'">'+L('تعديل','Edit')+'</button><button class="button secondary compact" type="button" data-remove-payroll-adjustment="'+esc(item.id)+'" data-staff="'+esc(entry.staffId)+'">'+L('حذف','Remove')+'</button>':'')+'</div>').join('')+'</section></dialog>';
 }
 export function mountPayroll(options) {
- const {state,language,esc,save,say,companyPrefix,downloadReport,render}=options;
+ const {state,language,esc,save,say,companyPrefix,render,bindSideDrawer}=options;
  const ar=language==='ar',L=(a,b)=>ar?a:b,month=monthFromRoute();
  const main=document.querySelector('#main');
+ if (revealedPayrollPage !== payrollPage()) revealedPayrollPage = '';
+ const applyVisibility = () => {
+  const visible = revealedPayrollPage === payrollPage();
+  main.classList.toggle('payroll-amounts-hidden', !visible);
+  for (const button of main.querySelectorAll('[data-payroll-eye]')) {
+   button.setAttribute('aria-pressed', String(visible));
+   button.setAttribute('aria-label',visible?L('إخفاء المبالغ','Hide amounts'):L('إظهار المبالغ','Show amounts'));
+  }
+ };
+ for (const button of main.querySelectorAll('[data-payroll-eye]')) button.onclick=()=>{
+  revealedPayrollPage=revealedPayrollPage===payrollPage()?'':payrollPage();
+  applyVisibility();
+ };
+ applyVisibility();
  const run=state.payrollRuns?.find(item=>item.month===month),locked=run?.status==='Approved';
  const entries=month?visiblePayrollEntries(state,month):[];
  const branchSelect=main.querySelector('#payroll-branch');
@@ -106,20 +142,61 @@ export function mountPayroll(options) {
  const personDialog=main.querySelector('#payroll-person-dialog');
  const closePerson=()=>{selectedEmployee=null;personDialog?.close();};
  if(personDialog){personDialog.querySelector('[data-close-payroll-person]').onclick=closePerson;personDialog.addEventListener('cancel',closePerson);personDialog.showModal();}
- const perform=async(control,action)=>{control.disabled=true;try{await action();}catch(error){say(error.message,true);}finally{control.disabled=false;}};
+ const perform=async(control,action)=>{const finish=beginSaveControl(control);if(!finish)return;try{await action();}catch(error){say(error.message,true);}finally{finish();}};
  const action=body=>save('payroll',{month,expectedVersion:run?.version??0,...body});
- const openDialog=(title,content,submit)=>{
+ const openDialog=(title,content,submit,{sliding=false}={})=>{
   const dialog=main.querySelector('#payroll-dialog');
   dialog.setAttribute('aria-labelledby','payroll-dialog-title');
   dialog.innerHTML='<header><h2 id="payroll-dialog-title">'+esc(title)+'</h2><button type="button" class="button secondary compact" data-close-payroll-dialog aria-label="'+L('إغلاق','Close')+'">×</button></header><form>'+content+'</form>';
-  dialog.querySelector('[data-close-payroll-dialog]').onclick=()=>dialog.close();
+  dialog.classList.remove('side-drawer','side-drawer-closing');
+  const close = sliding ? bindSideDrawer(dialog, () => dialog.replaceWith(dialog.cloneNode(false))) : () => dialog.close();
+  for (const button of dialog.querySelectorAll('[data-close-payroll-dialog],[data-cancel-adjustment]')) button.onclick=close;
   dialog.querySelector('form').onsubmit=event=>{event.preventDefault();if(submit)void perform(event.submitter,()=>submit(new FormData(event.target),event.target));};
   dialog.showModal();return dialog;
  };
- const bankButton=main.querySelector('#payroll-bank');
- if(bankButton)bankButton.onclick=()=>{
-  const options=payrollBanks.map(([id,nameAr,nameEn])=>'<option value="'+id+'"'+(run?.bank?.id===id?' selected':'')+'>'+esc(ar?nameAr:nameEn)+'</option>').join('');
-  openDialog(L('اختيار البنك','Choose bank'),'<label>'+L('البنك','Bank')+'<select name="bankId" required><option value="">'+L('اختر البنك','Choose bank')+'</option>'+options+'</select></label><button class="button primary">'+L('حفظ البنك','Save bank')+'</button>',async fields=>{await action({operation:'bank',bankId:fields.get('bankId')});});
+ const receivedButton=main.querySelector('#payroll-received');
+ if(receivedButton)receivedButton.onclick=()=>{
+  const branches=state.locations;
+  const preferred=payrollBranch(state)||branches[0].id;
+  const branchMarkup=branches.length===1?'<input type="hidden" name="branch" value="'+esc(preferred)+'">':
+   '<label>'+L('الفرع','Branch')+'<select name="branch">'+branches.map(branch=>'<option value="'+esc(branch.id)+'">'+esc(branch.name)+'</option>').join('')+'</select></label>';
+  const dialog=openDialog(L('مبلغ الدعم المستلم','Received support'),
+   branchMarkup+'<label>'+L('المبلغ المستلم (ر.س)','Received amount (SAR)')+'<input type="number" name="amount" required min="0" max="100000000" step="0.01"></label><button class="button primary">'+L('حفظ','Save')+'</button>',
+   async values=>{await action({operation:'employment-support-receipt',branchId:values.get('branch'),amount:Number(values.get('amount'))});dialog.close();});
+  const form=dialog.querySelector('form');
+  const branchField=form.elements.branch;
+  branchField.value=preferred;
+  const loadAmount=()=>{form.elements.amount.value=run?.employmentSupport?.[branchField.value]?.received??'';};
+  branchField.onchange=loadAmount;
+  loadAmount();
+ };
+ const supportButton=main.querySelector('#payroll-support');
+ if(supportButton)supportButton.onclick=()=>{
+  const branches=state.locations ?? [];
+  const dialog=openDialog(L('فاتورة دعم التوظيف','Employment support invoice'),
+    '<label>'+L('الفرع','Branch')+'<select name="branch" required>'+branches.map(branch=>'<option value="'+esc(branch.id)+'" '+(branch.id===payrollBranch(state)?'selected':'')+'>'+esc(branch.name)+'</option>').join('')+
+    '</select></label><p class="hint">'+L('أدخل مبلغ الدعم لكل اسم ورد في فاتورة الشهر واترك باقي الخانات فارغة. يحل الحفظ محل الفاتورة المسجلة لهذا الفرع والشهر.','Enter amounts for the names on the monthly invoice. Saving replaces this branch’s invoice for the month.')+'</p><div data-support-rows></div><button type="submit" class="button primary">'+L('حفظ الفاتورة','Save invoice')+'</button>',
+    async (values,form)=>{
+     const rows=[...form.querySelectorAll('[data-support-staff]')].filter(input=>input.value!=='').map(input=>({staffId:input.dataset.supportStaff,amount:input.valueAsNumber}));
+     const dates=[...form.querySelectorAll('[data-support-dates]')].filter(row=>row.dataset.changed==='true').map(row=>({
+      staffId:row.dataset.supportDates,start:row.querySelector('[data-support-start]').value,end:row.querySelector('[data-support-end]').value,
+     }));
+     await action({operation:'employment-support',branchId:values.get('branch'),rows,dates});
+     dialog.close();
+    });
+  const branchField=dialog.querySelector('select');
+  const draw=()=>{
+   const amounts=new Map(supportRows(run,branchField.value).map(row=>[row.staffId,row.amount]));
+   dialog.querySelector('[data-support-rows]').innerHTML=state.staff.filter(person=>person.nationality==='SA'&&person.branchId===branchField.value).map(person=>
+    '<fieldset class="payroll-support-entry" data-support-dates="'+esc(person.id)+'"><legend>'+esc((ar?person.nameAr:person.nameEn)||person.name)+'</legend><label>'+L('المبلغ','Amount')+'<input type="number" min="0.01" max="1000000" step="0.01" data-support-staff="'+esc(person.id)+'" value="'+(amounts.get(person.id)??'')+'"></label>'+
+    '<label>'+L('بداية الدعم','Support start')+'<input type="date" data-support-start value="'+esc(person.employmentSupport?.manual?.start??'')+'"></label>'+
+    '<label>'+L('نهاية الدعم','Support end')+'<input type="date" data-support-end value="'+esc(person.employmentSupport?.manual?.end??'')+'"></label></fieldset>').join('');
+   dialog.querySelector('[data-support-rows]').onchange=event=>{
+    if(event.target.matches('[data-support-start],[data-support-end]'))event.target.closest('[data-support-dates]').dataset.changed='true';
+   };
+  };
+  branchField.onchange=draw;
+  draw();
  };
  const payment=id=>{
   const entry=entries.find(item=>item.staffId===id), values=entry.payment??{};
@@ -138,16 +215,35 @@ export function mountPayroll(options) {
   const updateRate=()=>{if(!scheme||!rate)return;rate.readOnly=scheme.value!=='manual';if(rate.readOnly)rate.value=gosiRates(scheme.value,monthFromRoute(),saned.value==='yes').total;};
   scheme?.addEventListener('change',updateRate);saned?.addEventListener('change',updateRate);updateRate();
  };
- const adjustment=(id,categoryKey,existing)=>{
+ const adjustment=(id,categoryKey,item)=>{
   const category=payrollCategories.find(item=>item[0]===categoryKey);
-  const dialog=openDialog(existing?L('تعديل البند','Edit adjustment'):L(category[1]==='addition'?'إضافة مبلغ':'إضافة خصم',category[1]==='addition'?'Add amount':'Add deduction'),'<p>'+esc(labelFor(category,language))+'</p><label>'+L('المبلغ (ر.س)','Amount (SAR)')+'<input name="amount" type="number" min="0.01" max="100000000" step="0.01" required value="'+esc(existing?.amount??'')+'"></label><label>'+L('الوصف','Description')+'<textarea name="description" maxlength="1000" required>'+esc(existing?.description??'')+'</textarea></label><label class="payroll-upload">'+L('اختر ملفًا للتحميل أو اسحبه وأفلته هنا','Choose a file or drag and drop it here')+'<input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg"><small>PDF / PNG / JPG · '+L('حتى ٢ ميجابايت','Up to 2 MB')+'</small></label><div class="actions"><button class="button primary">'+(existing?L('حفظ','Save'):L('إضافة','Add'))+'</button><button type="button" class="button secondary" data-cancel-adjustment>'+L('إلغاء','Cancel')+'</button></div>',async(fields,form)=>{
+  const attendanceDateField = categoryKey === 'absence' ? '<div class="payroll-absence-dates"><label>'+L('الغياب من','Absence from')+
+    '<input name="attendanceDate" type="date" max="'+esc(state.today)+'" value="'+esc(item?.attendanceDate??'')+'"'+
+    (!item || item.attendanceDate ? ' required' : '')+'></label><label>'+L('إلى (اختياري)','To (optional)')+
+    '<input name="attendanceEndDate" type="date" max="'+esc(state.today)+'" value="'+esc(item?.attendanceEndDate??'')+'"></label></div>' : '';
+  const dialog=openDialog((item ? L('تعديل الخصم','Edit adjustment') : L(category[1]==='addition'?'إضافة مبلغ':'إضافة خصم',category[1]==='addition'?'Add amount':'Add deduction')),'<p>'+esc(labelFor(category,language))+'</p>'+attendanceDateField+'<label>'+L('المبلغ (ر.س)','Amount (SAR)')+'<input name="amount" type="number" min="0.01" max="100000000" step="0.01" value="'+esc(item?.amount??'')+'" required></label><label>'+L('الوصف','Description')+'<textarea name="description" maxlength="1000" required>'+esc(item?.description??'')+'</textarea></label><label class="payroll-upload">'+L('اختر ملفًا للتحميل أو اسحبه وأفلته هنا','Choose a file or drag and drop it here')+'<input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg"><small>PDF / PNG / JPG · '+L('حتى ٢ ميجابايت','Up to 2 MB')+'</small></label><div class="actions"><button class="button primary">'+(item ? L('حفظ','Save') : L('إضافة','Add'))+'</button><button type="button" class="button secondary" data-cancel-adjustment>'+L('إلغاء','Cancel')+'</button></div>',async(fields,form)=>{
+   if(fields.get('attendanceEndDate')&&(!fields.get('attendanceDate')||fields.get('attendanceEndDate')<fields.get('attendanceDate')))throw Error(L('أدخل تاريخ البداية واجعل تاريخ النهاية في نفس اليوم أو بعده.','Enter a start date and choose an end date on or after it.'));
    const file=fields.get('attachment');let attachment;
    if(file?.size){if(file.size>2*1024*1024||!['application/pdf','image/png','image/jpeg'].includes(file.type))throw Error(L('اختر ملف PDF أو PNG أو JPG حتى ٢ ميجابايت.','Choose a PDF, PNG or JPG up to 2 MB.'));
     const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file);});attachment={name:file.name,mime:file.type,data};}
-   await action({operation:existing?'edit-adjustment':'adjustment',staffId:id,...(existing?{adjustmentId:existing.id}:{category:categoryKey}),amount:Number(fields.get('amount')),description:fields.get('description'),...(attachment?{attachment}:{})});
-  });
-  dialog.querySelector('[data-cancel-adjustment]').onclick=()=>dialog.close();
+   await action({operation:'adjustment',staffId:id,category:categoryKey,amount:Number(fields.get('amount')),description:fields.get('description'),...(item?{adjustmentId:item.id}:{}),...(fields.get('attendanceDate')?{attendanceDate:fields.get('attendanceDate'),attendanceEndDate:fields.get('attendanceEndDate')??''}:{}),...(attachment?{attachment}:{})});
+  },{sliding:category[1]==='deduction'});
   const zone=dialog.querySelector('.payroll-upload');zone.ondragover=event=>event.preventDefault();zone.ondrop=event=>{event.preventDefault();if(event.dataTransfer.files.length)zone.querySelector('input').files=event.dataTransfer.files;};
+ };
+ const deductionDetails=(id,key)=>{
+  const entry=entries.find(person=>person.staffId===id);
+  const items=(entry.adjustments??[]).filter(item=>item.category===key&&!item.removedAt);
+  if(!items.length){adjustment(id,key);return;}
+  const details=openDialog(L('تفاصيل الخصومات','Deduction details'), '<p>'+esc(entry.nameEn||'—')+'</p>'+
+    items.map((item,index)=>'<section class="payroll-adjustment-item"><strong><bdi>'+number(item.amount)+'</bdi> '+L('ر.س','SAR')+
+      '</strong><p>'+esc(item.description)+'</p>'+(item.attendanceDate?'<p class="hint"><bdi>'+esc(item.attendanceDate)+(item.attendanceEndDate?' – '+esc(item.attendanceEndDate):'')+'</bdi></p>':'')+(item.createdAt?'<p class="hint"><bdi>'+esc(item.createdAt.slice(0,10))+'</bdi></p>':'')+
+      (!locked&&!item.system?'<button type="button" class="button secondary compact" data-edit-deduction="'+index+'">'+L('تعديل','Edit')+
+      '</button><button type="button" class="button secondary compact" data-remove-deduction="'+index+'">'+L('حذف','Remove')+'</button>':'')+'</section>').join('')+
+    (!locked?'<button type="button" class="button primary" data-add-deduction>'+L('إضافة خصم','Add deduction')+'</button>':''),null,{sliding:true});
+  const replace=callback=>{details.close();details.replaceWith(details.cloneNode(false));callback();};
+  for(const button of details.querySelectorAll('[data-edit-deduction]')) button.onclick=()=>replace(()=>adjustment(id,key,items[button.dataset.editDeduction]));
+  for(const button of details.querySelectorAll('[data-remove-deduction]')) button.onclick=()=>perform(button,()=>action({operation:'remove-adjustment',staffId:id,adjustmentId:items[button.dataset.removeDeduction].id}));
+  details.querySelector('[data-add-deduction]')?.addEventListener('click',()=>replace(()=>adjustment(id,key)));
  };
  for(const row of main.querySelectorAll('[data-payroll-month-status]')) {
   row.onclick=event=>{if(!event.target.closest('button,a,input,select'))row.querySelector('[data-open-payroll]').click();};
@@ -161,34 +257,53 @@ export function mountPayroll(options) {
   for(const row of rows)row.hidden=monthStatusFilter!=='all'&&row.dataset.payrollMonthStatus!==monthStatusFilter;
   main.querySelector('#payroll-month-filter-empty').hidden=rows.some(row=>!row.hidden);
  };
- for(const button of main.querySelectorAll('[data-open-payroll]'))button.onclick=()=>perform(button,async()=>{if(!state.payrollRuns?.some(run=>run.month===button.dataset.openPayroll))await save('payroll',{operation:'prepare',month:button.dataset.openPayroll});selectedEmployee=null;location.hash='payroll/'+button.dataset.openPayroll;});
+ for(const button of main.querySelectorAll('[data-open-payroll]'))button.onclick=()=>perform(button,async()=>{const origin=payrollPage();if(!state.payrollRuns?.some(run=>run.month===button.dataset.openPayroll))await save('payroll',{operation:'prepare',month:button.dataset.openPayroll});if(payrollPage()===origin){selectedEmployee=null;location.hash='payroll/'+button.dataset.openPayroll;}});
  for(const button of main.querySelectorAll('[data-payroll-person]'))button.onclick=()=>{selectedEmployee=button.dataset.payrollPerson; const old=main.querySelector('#payroll-person-dialog');old?.remove();main.insertAdjacentHTML('beforeend',drawer(entries.find(entry=>entry.staffId===selectedEmployee),locked,language,esc,state));mountPayroll(options);if(button.hasAttribute('data-payroll-adjustments'))main.querySelector('[data-payroll-adjustment-list]')?.scrollIntoView({block:'nearest'});};
  for(const select of main.querySelectorAll('[data-adjustment-category]'))select.onchange=()=>{if(select.value)adjustment(select.dataset.adjustmentCategory,select.value);};
  for(const button of main.querySelectorAll('[data-payroll-payment]'))button.onclick=()=>payment(button.dataset.payrollPayment);
  for(const button of main.querySelectorAll('[data-payroll-salary]'))button.onclick=()=>salary(button.dataset.payrollSalary);
  for(const button of main.querySelectorAll('[data-payroll-insurance]'))button.onclick=()=>insurance(button.dataset.payrollInsurance);
- for(const button of main.querySelectorAll('[data-payroll-adjust]'))button.onclick=()=>adjustment(button.dataset.staff,button.dataset.payrollAdjust);
+ for(const button of main.querySelectorAll('[data-payroll-adjust]'))button.onclick=()=>{const key=button.dataset.payrollAdjust;if(payrollCategories.find(item=>item[0]===key)?.[1]==='deduction')deductionDetails(button.dataset.staff,key);else adjustment(button.dataset.staff,key);};
+ for(const button of main.querySelectorAll('[data-remove-payroll-adjustment]'))button.onclick=()=>perform(button,()=>action({operation:'remove-adjustment',staffId:button.dataset.staff,adjustmentId:button.dataset.removePayrollAdjustment}));
  for(const button of main.querySelectorAll('[data-edit-payroll-adjustment]'))button.onclick=()=>{
   const id=button.dataset.staff;
   const item=entries.find(entry=>entry.staffId===id)?.adjustments.find(entry=>entry.id===button.dataset.editPayrollAdjustment&&!entry.removedAt&&!entry.system);
   if(item)adjustment(id,item.category,item);
  };
- for(const button of main.querySelectorAll('[data-remove-payroll-adjustment]'))button.onclick=()=>{
-  if(confirm(L('حذف هذا البند من المسير؟','Remove this adjustment from payroll?')))void perform(button,()=>action({operation:'remove-adjustment',staffId:button.dataset.staff,adjustmentId:button.dataset.removePayrollAdjustment}));
- };
- const search=main.querySelector('#payroll-search');if(search){search.value=readPageFilter(payrollPreference('search'),'');search.oninput=()=>{const text=normalizeSearch(search.value);for(const row of main.querySelectorAll('[data-payroll-row]'))row.hidden=!normalizeSearch(row.dataset.payrollRow).includes(text);writePageFilter(payrollPreference('search'),search.value);};search.oninput();}
- main.querySelector('#approve-payroll')?.addEventListener('click',event=>{if(confirm(L('اعتماد المسير وإيقاف التعديل عليه؟ راجع جميع الرواتب والإضافات والخصومات أولًا.','Approve and lock this payroll? Review all salaries and adjustments first.')))void perform(event.currentTarget,()=>action({operation:'approve',expectedVersion:run?.version??0}));});
- for(const button of main.querySelectorAll('[data-payroll-export]'))button.onclick=()=>perform(button,async()=>{
-  if(!payrollBanks.some(([id])=>id===run?.bank?.id)){bankButton.click();say(L('اختر البنك أولًا ثم اختر صيغة التصدير.','Choose the bank first, then export.'),true);return;}
-  const bankTemplate=button.dataset.payrollExport==='bank'||(button.dataset.payrollExport==='csv'&&run.bank.id==='snb');
+ const search=main.querySelector('#payroll-search');
+ if(search){
+  search.value=readPageFilter(payrollPreference('search'),'');
+  const rows=[...main.querySelectorAll('[data-payroll-row]')];
+  const count=main.querySelector('#payroll-result-count');
+  const empty=main.querySelector('#payroll-search-empty');
+  const format=new Intl.NumberFormat(language);
+  search.oninput=()=>{
+    const text=normalizeSearch(search.value);
+    let visible=0;
+    for(const row of rows){
+      row.hidden=!normalizeSearch(row.dataset.payrollRow).includes(text);
+      if(!row.hidden)visible++;
+    }
+    count.textContent=format.format(visible)+' '+L('موظف','employees');
+    if(empty)empty.hidden=visible>0;
+    writePageFilter(payrollPreference('search'),search.value);
+  };
+  search.oninput();
+ }
+ main.querySelector('#approve-payroll')?.addEventListener('click',event=>{if(confirm(L('اعتماد المسير وإيقاف التعديل عليه؟ راجع جميع الرواتب والإضافات والخصومات أولًا.','Approve and lock this payroll? Review all salaries and adjustments first.')))void perform(event.currentTarget,async()=>{const origin=payrollPage();await action({operation:'approve',resolvedAbsenceIds:resolvedPayrollAbsenceIds(payrollEntries(state,month))});if(payrollPage()===origin){selectedEmployee=null;location.hash='payroll/'+nextPayrollMonth(month);}});});
+ for(const button of main.querySelectorAll('[data-payroll-export]'))button.onclick=()=>{
+  const bankTemplate=button.dataset.payrollExport==='bank';
   if(bankTemplate){
     const bankEntries=entries;
     if(!bankEntries.length){say(L('لا يوجد موظفون مؤهلون للتصدير البنكي بعد استثناء تمهير.','No employees are eligible for bank export after excluding Tamheer.'),true);return;}
   }
-  const result=await action({operation:'export',format:button.dataset.payrollExport==='bank'?'xlsx':button.dataset.payrollExport,
-    bankTemplate,language,branchId:payrollBranch(state)||undefined});
-  const response=await fetch(companyPrefix+'/api/issued-reports?id='+encodeURIComponent(result.payrollReportId));
-  if(!response.ok)throw Error(L('تعذر تحميل التقرير. النسخة محفوظة في السجل.','Download failed. The report remains in history.'));
-  await document.fonts.ready;downloadReport(await response.json());say(L('بدأ التحميل وحُفظت نسخة في سجل التقارير الصادرة.','Download started; a copy was saved in issued reports.'));
- });
+  const body={month,operation:'export',format:bankTemplate?'xlsx':button.dataset.payrollExport,
+    bankTemplate,bankId:button.dataset.payrollBank,language,branchId:payrollBranch(state)||undefined};
+  button.closest('details').open=false;
+  void runReportJob({key:[companyPrefix,'payroll',month,body.format,body.bankId,body.branchId].join(':'),language,
+    load:async ({clientExportId,signal})=>{
+      const result=await save('payroll',{...body,clientExportId},{refreshView:false,signal});
+      return result.issuedReport;
+    },onDownload:()=>say(L('بدأ التحميل وحُفظت نسخة في سجل التقارير الصادرة.','Download started; a copy was saved in issued reports.'))});
+ };
 }

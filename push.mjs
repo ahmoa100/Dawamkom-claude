@@ -6,6 +6,7 @@ export const validExpoPushToken = token => typeof token === 'string' && /^(Expon
 
 export async function notifyAttendance(account, companyPrefix, event) {
   if (!runtime.delivery) return;
+  const ttl = event.ttl ?? 90;
   const title = language => language === 'en' ? 'Dawamkom' : 'دوامكم';
   const body = language => language === 'en' ? event.bodyEn : event.bodyAr;
   const url = event.url ?? companyPrefix + '/employee#attendance';
@@ -14,7 +15,7 @@ export async function notifyAttendance(account, companyPrefix, event) {
     const {default: webpush} = await import('web-push');
     await Promise.all(account.pushSubscriptions.map(({language, ...subscription}) => webpush.sendNotification(subscription,
       JSON.stringify({title: title(language), body: body(language), url, tag: 'attendance-' + event.id}), {
-        TTL: 90, timeout: 5000, vapidDetails: {subject: 'mailto:info@dawamkom.net', publicKey, privateKey},
+        TTL: ttl, timeout: 5000, vapidDetails: {subject: 'mailto:info@dawamkom.net', publicKey, privateKey},
       }).catch(error => { if (![404,410].includes(error.statusCode)) console.error('Attendance web push unavailable:', error.statusCode ?? error.name); })));
   })());
   const tokens = (account.nativePushTokens ?? []).filter(item => validExpoPushToken(item.token));
@@ -23,7 +24,7 @@ export async function notifyAttendance(account, companyPrefix, event) {
       method: 'POST', headers: {'Content-Type': 'application/json', ...(process.env.DAWAMAK_EXPO_ACCESS_TOKEN ?
         {Authorization: 'Bearer ' + process.env.DAWAMAK_EXPO_ACCESS_TOKEN} : {})},
       body: JSON.stringify(tokens.map(item => ({to: item.token, title: title(item.language), body: body(item.language),
-        sound: 'default', channelId: 'attendance', ttl: 90, data: {url, reminderId: event.id}}))),
+        sound: 'default', channelId: 'attendance', ttl, data: {url, reminderId: event.id}}))),
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) throw new Error('Expo push HTTP ' + response.status);
@@ -48,10 +49,14 @@ export function pushSubscription(value, language) {
   }
 }
 
-export async function notifyApproval(account, companyPrefix, id) {
-  if (!runtime.delivery) return;
+export async function notifyRequestDecision(account, companyPrefix, id, status) {
+  if (!runtime.delivery || !['Approved', 'Declined'].includes(status)) return;
+  const approved = status === 'Approved';
+  const bodyAr = approved ? 'تم اعتماد طلبك.' : 'تم رفض طلبك.';
+  const bodyEn = approved ? 'Your request was approved.' : 'Your request was declined.';
+  const tag = 'request-decision-' + id;
   if (account?.nativePushTokens?.length) void notifyAttendance({nativePushTokens: account.nativePushTokens}, companyPrefix, {
-    id: 'approval-' + id, bodyAr: 'تم اعتماد طلبك.', bodyEn: 'Your request was approved.', url: companyPrefix + '/employee#requests',
+    id: tag, bodyAr, bodyEn, url: companyPrefix + '/employee#requests',
   });
   if (!pushPublicKey || !account?.pushSubscriptions?.length) return;
   try {
@@ -59,9 +64,9 @@ export async function notifyApproval(account, companyPrefix, id) {
     await Promise.all(account.pushSubscriptions.map(({ language, ...subscription }) =>
       webpush.sendNotification(subscription, JSON.stringify({
         title: language === 'en' ? 'Dawamkom' : 'دوامكم',
-        body: language === 'en' ? 'Your request was approved.' : 'تم اعتماد طلبك.',
+        body: language === 'en' ? bodyEn : bodyAr,
         url: companyPrefix + '/employee#requests',
-        tag: 'approval-' + id,
+        tag,
       }), {
         TTL: 86400, timeout: 5000,
         vapidDetails: { subject: 'mailto:info@dawamkom.net', publicKey, privateKey },

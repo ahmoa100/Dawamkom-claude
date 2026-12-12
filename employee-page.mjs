@@ -6,7 +6,7 @@ const passwordRules = (id, hidden = false) => `<div class="employee-password-rul
 
 export const employeePage = `<!doctype html>
 <html lang="ar" dir="rtl" class="employee-page employee-loading">
-<head><script src="/theme.js"></script><link rel="modulepreload" href="/employee.js"><link rel="modulepreload" href="/punch-feedback.js"><link rel="modulepreload" href="/ux.js"><link rel="modulepreload" href="/profile-avatar.js"><link rel="modulepreload" href="/device-interface.js"><link rel="modulepreload" href="/ar.js"><link rel="modulepreload" href="/employee-greetings.js"><link rel="modulepreload" href="/work-schedule.js"><meta charset="utf-8"><meta name="dawamkom-release" content="__DAWAMKOM_RELEASE__"><script type="module" src="/update-notice.js"></script><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#14282e">
+<head><script src="/theme.js"></script><script>if (!new URLSearchParams(location.search).has("baseline")) document.documentElement.dataset.design = "local";</script><link rel="modulepreload" href="/employee.js"><link rel="modulepreload" href="/punch-feedback.js"><link rel="modulepreload" href="/ux.js"><link rel="modulepreload" href="/profile-avatar.js"><link rel="modulepreload" href="/device-interface.js"><link rel="modulepreload" href="/ar.js"><link rel="modulepreload" href="/employee-greetings.js"><link rel="modulepreload" href="/work-schedule.js"><meta charset="utf-8"><meta name="dawamkom-release" content="__DAWAMKOM_RELEASE__"><script type="module" src="/update-notice.js"></script><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#14282e">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="دوامكم">
 <link rel="manifest" href="./employee.webmanifest">
 <title>حساب الموظف | dawamkom</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/theme.css"><script type="module" src="/employee.js"></script></head>
@@ -28,7 +28,7 @@ export const employeePage = `<!doctype html>
 </dl>
 <form id="employee-auth" hidden>
 <label id="employee-email">البريد الإلكتروني<input name="email" type="email" autocomplete="username" inputmode="email" dir="ltr"></label>
-<div class="auth-password-field"><div class="auth-password-heading"><label for="employee-login-password">كلمة المرور</label><a id="employee-forgot" href="/forgot-password">هل نسيت كلمة المرور؟</a></div><input id="employee-login-password" name="password" type="password" maxlength="128" required></div>
+<div class="auth-password-field"><div class="auth-password-heading"><label for="employee-login-password">كلمة المرور</label><a id="employee-forgot" href="/forgot-password">هل نسيت كلمة المرور؟</a></div><input id="employee-login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required></div>
 ${passwordRules('employee-password-rules', true)}
 <label id="employee-confirm">تأكيد كلمة المرور<input name="confirmation" type="password" autocomplete="new-password" maxlength="128"></label>
 <button class="button primary" id="employee-submit"></button>
@@ -36,16 +36,20 @@ ${passwordRules('employee-password-rules', true)}
 </form>
 <section id="employee-dashboard" hidden>
 <div data-employee-view="home">
-<div id="employee-reminder-optin" class="card" hidden><p>فعّل الإشعارات لتصلك تذكيرات بداية ونهاية الدوام.</p><button type="button" class="button secondary" id="employee-enable-reminders">تفعيل تذكيرات الدوام</button></div>
-<h2 class="employee-greeting" id="employee-greeting" aria-live="polite" aria-atomic="true"></h2>
+
+<h2 class="employee-greeting" id="employee-greeting" aria-live="polite" aria-atomic="true"></h2><p id="manager-preview-date" hidden></p>
 <p id="employee-sample-requests" class="hint" hidden>بطاقات الطلبات التجريبية</p>
 <section class="card employee-attendance-card" aria-label="الحضور والانصراف">
-<p id="employee-shift" class="employee-shift" aria-live="polite"></p>
+<header id="manager-preview-punch-head" hidden><strong>حضوري اليوم</strong><span id="manager-preview-punch-state"></span></header><p id="employee-shift" class="employee-shift" aria-live="polite"></p>
+<span id="employee-late-arrival-permission" class="badge green" hidden></span>
 <time id="employee-timer" class="employee-timer" dir="ltr">00:00</time>
+<p id="manager-punch-area" role="status" hidden></p>
 <p id="employee-location-note" class="hint" hidden>لم تحدد الشركة موقع عمل بعد. يتاح تسجيل الحضور والانصراف بعد تحديده.</p>
-<button type="button" class="button primary" id="employee-punch"><img src="/punch-fingerprint.png" class="employee-punch-icon" alt="" width="30" height="30"><span id="employee-punch-label">تسجيل البصمة</span></button>
+<dl id="manager-preview-punch-totals" hidden><div><dt>الحضور</dt><dd id="manager-preview-in">—</dd></div><div><dt>الانصراف</dt><dd id="manager-preview-out">—</dd></div><div><dt>ساعات العمل</dt><dd id="manager-preview-work">—</dd></div></dl><button type="button" class="button primary" id="employee-punch"><img src="/punch-fingerprint.png" class="employee-punch-icon" alt="" width="30" height="30"><span id="employee-punch-label">تسجيل البصمة</span></button>
 <ul id="employee-scheduled-periods" class="employee-scheduled-periods" hidden></ul>
+<p id="employee-punch-sync" class="hint" role="status" hidden></p>
 </section>
+<section id="manager-preview-summary" aria-label="ملخص الفريق" hidden></section><section id="manager-preview-attention" aria-label="تحتاج انتباهك" hidden><header class="employee-section-heading"><h2>تحتاج انتباهك</h2><button id="manager-documents-view-all" type="button" aria-haspopup="dialog">عرض الكل</button></header><div><button id="manager-document-attention-card" type="button" aria-haspopup="dialog" hidden><bdi></bdi><span><strong>مستندات تحتاج متابعة</strong><small>عرض المستندات</small></span><span aria-hidden="true">‹</span></button><p id="manager-document-attention-empty" class="employee-empty-state manager-approval-empty">لا توجد مستندات تحتاج متابعة.</p></div><div id="manager-attendance-attention"></div></section>
 <div id="employee-personal-home">
 <section class="employee-quick-actions" aria-labelledby="employee-quick-title">
 <header><h2 id="employee-quick-title">عمليات سريعة</h2><button type="button" class="button secondary employee-icon-button" id="employee-quick-customize" aria-label="إضافة اختصارات" aria-haspopup="dialog" hidden>+</button></header>
@@ -54,8 +58,6 @@ ${passwordRules('employee-password-rules', true)}
 <svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M33 32a16.5 16.5 0 1 1 4-10M20 11v10l6 3"/><path class="employee-quick-accent" d="m26 38 13-13 5 5-13 13-6 1z"/></svg>تصحيح البصمة</button>
 <button type="button" class="button secondary" data-quick-request="leave" aria-haspopup="dialog">
 <svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><rect x="7" y="13" width="34" height="26" rx="2"/><path d="M19 13V7h10v6M13 39v4m22-4v4"/><path class="employee-quick-accent" d="M15 18v16m18-16v16"/></svg>إجازة</button>
-<button type="button" class="button secondary" data-quick-request="Attendance excuse" aria-haspopup="dialog">
-<svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M33 35a17 17 0 1 1 3-20M21 14v9l5 3"/><path class="employee-quick-accent" d="M31 28h13m-5-5 5 5-5 5"/></svg>الاستئذان</button>
 <button type="button" class="button secondary" id="employee-document-wallet" aria-haspopup="dialog" hidden><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M6 13h15l4 5h17v21H6z"/><path class="employee-quick-accent" d="M15 26h18m-18 6h12"/></svg>محفظة المستندات</button>
 </div>
 </section>
@@ -66,34 +68,37 @@ ${passwordRules('employee-password-rules', true)}
 </section>
 </div>
 <div id="employee-team-home" hidden>
-<section id="employee-team-pending-section" aria-labelledby="employee-team-requests-title"><h2 id="employee-team-requests-title">طلبات تحتاج موافقتك</h2><ul id="employee-team-requests" aria-labelledby="employee-team-requests-title" tabindex="0"></ul></section>
+<section id="employee-team-pending-section" aria-labelledby="employee-team-requests-title"><header class="employee-section-heading"><h2 id="employee-team-requests-title">طلبات تحتاج موافقتك</h2><button id="manager-preview-all" type="button" hidden>عرض الكل ‹</button></header><ul id="employee-team-requests" aria-labelledby="employee-team-requests-title" tabindex="0"></ul></section>
 <section id="employee-team-attendance-section" aria-labelledby="employee-team-attendance-title"><h2 id="employee-team-attendance-title">حضور اليوم</h2><div id="employee-team-metrics" class="employee-team-metrics" aria-label="ملخص الفريق"></div></section>
 <section aria-labelledby="employee-team-leave-title"><h2 id="employee-team-leave-title">إجازات الفريق</h2><ul id="employee-team-leave" aria-labelledby="employee-team-leave-title" tabindex="0"></ul></section>
 <p id="employee-team-status" role="status"></p>
 </div>
 </div>
 <section data-employee-view="attendance" hidden>
-<h2>الحضور</h2>
-<div class="employee-calendar-header">
+<div class="employee-attendance-heading"><h2>الحضور</h2><div id="manager-attendance-tabs" class="employee-home-tabs" role="group" aria-label="عرض الحضور" hidden><button type="button" class="button" data-manager-attendance="own" aria-pressed="true">أنا</button><button type="button" class="button" data-manager-attendance="team" aria-pressed="false">فريقي</button></div></div>
+<div id="manager-preview-attendance-date"></div>
+<div id="manager-own-attendance">
+<div class="employee-calendar-header month-navigation">
 <button type="button" class="button secondary employee-icon-button" data-attendance-month="-1" aria-label="الشهر السابق"><span dir="ltr" aria-hidden="true">‹</span></button>
 <strong id="employee-calendar-month"></strong>
 <button type="button" class="button secondary employee-icon-button" data-attendance-month="1" aria-label="الشهر التالي"><span dir="ltr" aria-hidden="true">›</span></button>
 </div>
 <div id="employee-calendar-grid" class="employee-calendar-grid"></div>
-<div class="employee-calendar-legend"><span data-day-status="complete">حضور مكتمل</span><span data-day-status="missing">بصمة ناقصة</span><span data-day-status="issue">غياب أو سجل يحتاج مراجعة</span><span data-day-status="off">لا يلزم الحضور</span></div>
 <div id="employee-calendar-details" class="card" aria-live="polite"></div>
+</div>
+<div id="manager-team-attendance" hidden></div>
 </section>
-<section data-employee-view="requests" hidden><h2>الطلبات</h2>
+<section data-employee-view="requests" hidden><header class="employee-requests-heading"><h2>الطلبات</h2><button type="button" class="button primary" id="mobile-own-new-request" data-quick-request="all" aria-haspopup="dialog" hidden>＋ إضافة طلب</button></header>
 <div id="employee-request-scope" class="employee-home-tabs" role="group" aria-label="الطلبات" hidden><button type="button" class="button" data-request-scope="own" aria-pressed="true">طلباتي</button><button type="button" class="button" data-request-scope="team" aria-pressed="false">طلبات الفريق</button></div>
 <div id="employee-own-requests-panel"><button type="button" class="button primary employee-new-request" data-quick-request="all">＋ طلب جديد</button><div id="employee-request-filters" class="employee-request-filters" role="group" aria-label="حالة الطلب"><button type="button" data-request-filter="pending" aria-pressed="true">قيد المراجعة <b>0</b></button><button type="button" data-request-filter="completed" aria-pressed="false">المكتملة <b>0</b></button><button type="button" data-request-filter="all" aria-pressed="false">الكل <b>0</b></button></div><p id="employee-history-limit" class="hint" hidden></p><div id="employee-requests-history"></div></div>
-<div id="employee-team-requests-panel" hidden><div id="employee-team-request-filters" class="employee-home-tabs" role="group" aria-label="حالة الطلب"><button type="button" class="button" data-team-request-filter="pending" aria-pressed="true"></button><button type="button" class="button" data-team-request-filter="all" aria-pressed="false">الكل</button></div><div id="employee-team-request-history"></div></div>
+<div id="employee-team-requests-panel" hidden><div id="employee-team-request-filters" class="employee-home-tabs" role="group" aria-label="حالة الطلب"><button type="button" class="button" data-team-request-filter="pending" aria-pressed="true"></button><button type="button" class="button" data-team-request-filter="all" aria-pressed="false">الكل</button><button type="button" class="button" data-team-request-filter="approved" aria-pressed="false" hidden></button><button type="button" class="button" data-team-request-filter="declined" aria-pressed="false" hidden></button></div><label id="manager-preview-request-search" hidden><input type="search" aria-label="البحث في الطلبات" placeholder="ابحث باسم الموظف أو نوع الطلب"></label><div id="employee-team-request-history"></div></div>
 <section class="card" id="employee-device-inbox" aria-labelledby="employee-device-title" hidden>
 <h2 id="employee-device-title">الطلبات: تغيير الجوال</h2>
 <div id="employee-device-list"></div>
 <p id="employee-device-status" role="status"></p>
 </section>
 </section>
-<section data-employee-view="more" hidden><div class="card employee-profile-summary"><h2 id="employee-more-name"></h2><p id="employee-more-title"></p><p id="employee-more-company"></p><button type="button" class="button secondary" data-employee-page="profile">عرض الملف الشخصي</button></div></section>
+<section data-employee-view="more" hidden><div hidden><h2 id="employee-more-name"></h2><p id="employee-more-title"></p><p id="employee-more-company"></p></div><div class="manager-preview-more-grid"><button type="button" data-manager-more="boards"><span aria-hidden="true">□</span><strong>لوحات</strong></button><button type="button" data-manager-more="tasks"><span aria-hidden="true">${cardIcons.request}</span><strong>المهام</strong></button><button type="button" data-manager-more="documents"><span aria-hidden="true">${cardIcons.leave}</span><strong>محفظة المستندات</strong></button><button type="button" data-manager-more="followup"><span aria-hidden="true">${cardIcons.request}</span><strong>مركز المتابعة</strong></button><button type="button" data-manager-more="settings"><span aria-hidden="true">${cardIcons.person}</span><strong>الإعدادات</strong></button></div></section>
 <section data-employee-view="profile" hidden>
 <header class="employee-account-heading"><h2>حسابي</h2></header>
 <div class="employee-profile-heading"><button type="button" class="employee-profile-avatar" data-profile-avatar aria-label="تغيير الصورة الشخصية"><svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M3 22v-3a9 9 0 0 1 18 0v3z"/></svg></button><div><h3 id="employee-profile-name"></h3><p id="employee-profile-job"></p><small id="employee-profile-company"></small></div></div>
@@ -102,13 +107,16 @@ ${passwordRules('employee-password-rules', true)}
 <div id="employee-profile-all-panel" class="employee-profile-directory">
 <div class="employee-account-shortcuts"><button type="button" data-employee-page="profile-leaves" class="employee-account-leave"><span class="employee-card-icon" aria-hidden="true">${cardIcons.leave}</span><strong id="employee-account-leave-balance">—</strong><small>رصيد الإجازات</small></button></div>
 <h3 class="employee-section-label">بياناتي</h3><div class="employee-account-menu">
+<button type="button" data-staff-tasks><span class="employee-card-icon" aria-hidden="true">${cardIcons.request}</span><span><strong>المهام</strong></span><span aria-hidden="true">‹</span></button>
+<button type="button" data-staff-followup hidden><span class="employee-card-icon" aria-hidden="true" data-ticket-profile-icon></span><span><strong>مركز المتابعة</strong></span><span aria-hidden="true">‹</span></button>
 <button type="button" data-employee-page="profile-personal" data-profile-searchable="personal"><span class="employee-card-icon" aria-hidden="true">${cardIcons.person}</span><span><strong>المعلومات الشخصية</strong><small>الهوية والتواصل وبيانات العمل</small></span><span aria-hidden="true">‹</span></button>
 <button type="button" data-employee-page="profile-leaves" data-profile-searchable="leave"><span class="employee-card-icon" aria-hidden="true">${cardIcons.leave}</span><span><strong>الإجازات</strong><small>الرصيد والحالية والسابقة</small></span><span aria-hidden="true">‹</span></button></div></div>
 <h3 class="employee-section-label">تفضيلاتي</h3>
-<div id="employee-profile-settings-panel" class="card employee-profile-options employee-settings-list">
+<div id="employee-profile-settings-panel" class="card employee-profile-options employee-settings-list"><button type="button" class="employee-setting-row" data-manager-more="boards"><strong>لوحات</strong><span aria-hidden="true">‹</span></button>
 <div hidden class="employee-setting-row" data-profile-searchable="biometric fingerprint face id بصمة"><div><strong>تفعيل تسجيل الدخول بالبصمة</strong><small id="employee-biometric-unavailable">ستتوفر لاحقًا</small></div><button type="button" class="employee-biometric-switch" role="switch" aria-checked="false" aria-label="تفعيل تسجيل الدخول بالبصمة" aria-describedby="employee-biometric-unavailable" disabled><span></span></button></div>
 <label class="employee-setting-row" data-profile-searchable="appearance theme light dark المظهر فاتح داكن"><span><strong>المظهر</strong><small>محفوظ على هذا الجهاز</small></span><input type="checkbox" role="switch" class="employee-theme-switch" data-theme-switch aria-label="الوضع الفاتح"></label>
-<label class="employee-setting-row" data-profile-searchable="language اللغة"><span><strong>اللغة</strong></span><select id="employee-language"><option value="ar">العربية</option><option value="en">English</option></select></label>
+<div class="employee-setting-row" id="employee-reminder-optin" data-profile-searchable="attendance reminders تذكيرات الدوام" hidden><button type="button" class="button secondary" id="employee-enable-reminders">تفعيل تذكيرات الدوام</button></div>
+<label class="employee-setting-row" data-profile-searchable="language اللغة"><span><strong>اللغة</strong></span><select id="employee-language"><option value="ar">العربية</option><option value="en">English</option><option value="zh-CN">中文</option></select></label>
 <details class="employee-account-help"><summary>الأمان والمساعدة</summary><button type="button" class="employee-setting-row" id="employee-password-open" data-profile-searchable="password كلمة المرور"><strong>تغيير كلمة المرور</strong><span aria-hidden="true">‹</span></button>
 <a class="employee-setting-row" href="/support"><strong>الدعم / Support</strong><span aria-hidden="true">‹</span></a><a class="employee-setting-row" href="/privacy"><strong>سياسة الخصوصية / Privacy</strong><span aria-hidden="true">‹</span></a>
 </details><button type="button" class="employee-setting-row employee-settings-logout" id="employee-logout" data-profile-searchable="sign out logout تسجيل الخروج"><strong>تسجيل الخروج</strong><span aria-hidden="true">↪</span></button></div>
@@ -146,7 +154,7 @@ ${passwordRules('employee-password-rules', true)}
 <button type="button" data-employee-page="attendance"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M7 16h32m-24-8v8m16-8v8M39 21v-9H7v28h17"/><path class="employee-nav-accent" d="M34 23a10 10 0 1 0 0 20a10 10 0 1 0 0-20m0 4v6l4 2"/></svg><span>الحضور</span></button>
 <button type="button" data-employee-page="requests"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M12 7h17l7 7v27H12zM29 7v8h7M18 23h12"/><path class="employee-nav-accent" d="M18 30h9"/></svg><span>الطلبات</span></button>
 <button type="button" data-employee-page="profile"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="15" r="8"/><path d="M8 41v-4a16 16 0 0 1 32 0v4z"/></svg><span>حسابي</span></button>
-</nav>
+<button type="button" data-employee-page="more" id="manager-preview-more" hidden><svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="11" cy="24" r="2"/><circle cx="24" cy="24" r="2"/><circle cx="37" cy="24" r="2"/></svg><span>المزيد</span></button></nav>
 <dialog class="employee-sheet" id="employee-password-dialog" aria-labelledby="employee-password-title">
 <header><button type="button" data-employee-close class="button secondary employee-icon-button" aria-label="رجوع">›</button><h2 id="employee-password-title">تغيير كلمة المرور</h2></header>
 <form id="employee-password-form">
@@ -167,9 +175,10 @@ ${passwordRules('employee-change-password-rules')}
 <label id="employee-loan-repayment" hidden>طريقة السداد<select name="repaymentInstallments" disabled><option value="1">كامل المبلغ</option><option value="2">دفعتين</option><option value="3">3 دفعات</option><option value="4">4 دفعات</option></select></label>
 <label id="employee-shift-change" hidden><span>الفترة المطلوبة</span><select name="periodId" disabled></select></label>
 <label id="employee-shift-change-second" hidden><span>الفترة الثانية</span><select name="secondPeriodId" disabled></select></label>
+<label id="employee-punch-location-change" hidden><span>مكان التحضير المطلوب</span><select name="punchSiteId" disabled></select></label>
 <label id="employee-cancel-leave" hidden><span>الإجازة المراد إلغاؤها</span><select name="leaveRequestId" disabled></select></label>
 <p id="employee-cancel-leave-empty" class="hint" role="status" hidden></p>
-<label id="employee-excuse-type" hidden>النوع<select name="excuseType"></select></label>
+<label id="employee-excuse-time" hidden><span>وقت الاستئذان</span><input name="excuseTime" type="time" disabled></label>
 <div id="employee-request-dates"><label><span id="employee-request-date-label">التاريخ</span><input name="date" type="date" required></label>
 <label id="employee-request-end"><span id="employee-request-end-label">انتهاء</span><input name="end" type="date"></label></div>
 <fieldset id="employee-correction-times" class="employee-correction-times" hidden><legend>وقت التصحيح المقترح</legend><p id="employee-correction-status" role="status"></p>

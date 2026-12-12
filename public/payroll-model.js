@@ -1,3 +1,4 @@
+import { attendanceState } from './ux-model.js';
 export const payrollBanks = [
  ['snb','البنك الأهلي السعودي','Saudi National Bank'],
  ['aljazira','بنك الجزيرة','Bank AlJazira'],
@@ -26,10 +27,25 @@ export function gosiRates(scheme, month, saned = true) {
   const pension = scheme === 'old' ? 9 : month >= '2028-07' ? 11 : month >= '2027-07' ? 10.5 : month >= '2026-07' ? 10 : month >= '2025-07' ? 9.5 : 9;
   return {pension,saned:saned ? .75 : 0,total:pension+(saned ? .75 : 0)};
 }
+export const isPayrollAbsence = (workspace, person, day, now) =>
+  (!person.termination || day <= person.termination.date) &&
+  !person.attendanceExempt && attendanceState(workspace, person, day, now) === 'Absent';
+export function hasPayrollAbsenceInRange(workspace, person, start, end, now) {
+  const date = new Date(start + 'T00:00:00Z');
+  const last = Date.parse(end);
+  while (date.getTime() <= last) {
+    if (isPayrollAbsence(workspace, person, date.toISOString().slice(0, 10), now)) return true;
+    date.setUTCDate(date.getUTCDate() + 1);
+  }
+  return false;
+}
+export const resolvedPayrollAbsenceIds = entries => entries.flatMap(entry =>
+  (entry.adjustments ?? []).filter(item => !item.removedAt && item.absenceResolved).map(item => item.id)).sort();
+export const activePayrollAdjustment = item => !item.removedAt && !item.absenceResolved;
 export function payrollTotals(entry) {
   const gross = payrollMoney(entry.base + entry.housing + entry.other);
   const insurance = payrollMoney(entry.insuranceBase * entry.insuranceRate / 100 * entry.insuranceDays / 30);
-  const adjustments = (entry.adjustments ?? []).filter(item => !item.removedAt);
+  const adjustments = (entry.adjustments ?? []).filter(activePayrollAdjustment);
   const additions = payrollMoney(adjustments.filter(item => item.kind === 'addition').reduce((sum, item) => sum + item.amount, 0));
   const deductions = payrollMoney(insurance + adjustments.filter(item => item.kind === 'deduction').reduce((sum, item) => sum + item.amount, 0));
   return { gross, insurance, additions, deductions, net: payrollMoney(gross + additions - deductions) };
@@ -62,12 +78,20 @@ export function payrollEntry(person, month) {
     payment: {identity:person.identityNumber??'',account:person.iban??'',bankCode:'',address:person.address??'',...person.bankPayment},
     ...automaticInsurance(person,month), adjustments: [] };
 }
-export function payrollEntries(workspace, month) {
+export function payrollEntries(workspace, month, now = Date.now()) {
   const saved = workspace.payrollRuns?.find(run => run.month === month);
+  const stillOnPayroll = person => !person?.termination || person.termination.date.slice(0,7) >= month;
   if (saved) {
-    const entries=saved.status==='Approved'?saved.entries:saved.entries.map(entry=>{
+    const entries=saved.status==='Approved'?saved.entries:saved.entries.filter(entry=>
+      stillOnPayroll(workspace.staff.find(person=>person.id===entry.staffId))).map(entry=>{
       const person=workspace.staff.find(item=>item.id===entry.staffId);
       if(!person)return entry;
+      if (entry.adjustments?.some(item => item.category === 'absence' && item.attendanceDate && !item.removedAt)) {
+        entry = {...entry, adjustments: entry.adjustments.map(item =>
+          item.category === 'absence' && item.attendanceDate && !item.removedAt
+            ? {...item, absenceResolved: !hasPayrollAbsenceInRange(workspace, person, item.attendanceDate, item.attendanceEndDate || item.attendanceDate, now)}
+            : item)};
+      }
       const profileOtherAllowances = Number(person.salary?.monthlyOtherAllowances ?? 0);
       if (profileOtherAllowances !== (entry.profileOtherAllowances ?? 0)) {
         entry = {...entry, profileOtherAllowances, other: payrollMoney(Math.max(0, entry.other - (entry.profileOtherAllowances ?? 0) + profileOtherAllowances))};
@@ -82,14 +106,23 @@ export function payrollEntries(workspace, month) {
     return withLoanRepayments(entries,workspace.loanSchedules,month);
   }
   const {end} = payrollMonthBounds(month);
-  return withLoanRepayments(workspace.staff.filter(person => person.status !== 'Removed' && (!person.joinDate || person.joinDate <= end)).map(person=>payrollEntry(person,month)), workspace.loanSchedules, month);
+  return withLoanRepayments(workspace.staff.filter(person =>
+    (person.status !== 'Removed' || person.termination) && stillOnPayroll(person) &&
+    (!person.joinDate || person.joinDate <= end)).map(person=>payrollEntry(person,month)), workspace.loanSchedules, month);
+}
+export function nextPayrollMonth(month) {
+  const date = new Date(month + '-01T00:00:00Z');
+  date.setUTCMonth(date.getUTCMonth() + 1);
+  return date.toISOString().slice(0,7);
 }
 export function payrollMonths(workspace) {
   const current = workspace.today.slice(0,7);
   const dates = [current, ...(workspace.payrollRuns ?? []).map(run => run.month),
     ...workspace.staff.filter(person => person.status !== 'Removed').map(person => person.joinDate?.slice(0,7)).filter(value => value && value <= current)];
   const first = dates.sort()[0], result = [];
-  const cursor = new Date(current + '-01T00:00:00Z');
+  const firstAvailable = (workspace.payrollRuns ?? []).some(run => run.month===current && run.status==='Approved') ? nextPayrollMonth(current) : current;
+  const latest = (workspace.payrollRuns ?? []).reduce((last, run) => run.month > last ? run.month : last, firstAvailable);
+  const cursor = new Date(latest + '-01T00:00:00Z');
   while (cursor.toISOString().slice(0,7) >= first) {
     result.push(cursor.toISOString().slice(0,7)); cursor.setUTCMonth(cursor.getUTCMonth()-1);
   }
@@ -99,28 +132,39 @@ export function hasEnglishPayrollName(name) {
   return typeof name === 'string' && /\p{Script=Latin}/u.test(name) && !/\p{Script=Arabic}/u.test(name);
 }
 
-export function payrollExportEntries(entries, staff, { bankTemplate = false } = {}) {
+export function payrollExportEntries(entries, staff, { bankTemplate = false, bankId } = {}) {
   const people = new Map(staff.map(person => [person.id, person]));
   const included = bankTemplate
     ? entries.filter(entry => (people.get(entry.staffId)?.contractType ?? entry.contractType) !== 'Tamheer')
     : entries;
   return included.map(entry => {
-    const current = people.get(entry.staffId)?.nameEn;
+    const person = people.get(entry.staffId);
+    const current = person?.nameEn;
     const nameEn = hasEnglishPayrollName(current) ? current : hasEnglishPayrollName(entry.nameEn) ? entry.nameEn : '';
-    return {...entry, nameEn};
+    if (!bankTemplate || bankId !== 'aljazira' || !person) return {...entry, nameEn};
+    const saved = entry.payment ?? {};
+    const profile = person.bankPayment ?? {};
+    const normalizedAccount = value => String(value ?? '').replace(/\s/g, '').toUpperCase();
+    const savedAccount = normalizedAccount(saved.account);
+    const profileAccount = normalizedAccount(profile.account) || normalizedAccount(person.iban);
+    const account = savedAccount || profileAccount;
+    const profileBankCode = account && account === normalizedAccount(profile.account) ? profile.bankCode : '';
+    const bankCode = (savedAccount ? saved.bankCode?.trim() : '') || profileBankCode || '';
+    const identity = saved.identity?.trim() || profile.identity?.trim() || person.identityNumber || '';
+    return {...entry, nameEn, payment:{...saved,account,bankCode,identity}};
   });
 }
 
 export function payrollReportRows(entries, language) {
   const ar = language === 'ar';
-  const used = payrollCategories.filter(([key]) => entries.some(entry => entry.adjustments?.some(item => !item.removedAt && item.category === key)));
+  const used = payrollCategories.filter(([key]) => entries.some(entry => entry.adjustments?.some(item => activePayrollAdjustment(item) && item.category === key)));
   const headers = ar ? ['رقم الموظف','اسم الموظف','الراتب الأساسي','بدل سكن','أخرى','إجمالي الراتب','التأمينات الاجتماعية'] :
     ['Employee number','Employee name','Basic salary','Housing allowance','Other allowances','Gross salary','Social insurance'];
   headers.push(...used.map(item => item[ar ? 2 : 3]), ...(ar ? ['إجمالي الإضافات','إجمالي الخصومات','صافي الراتب'] : ['Total additions','Total deductions','Net salary']));
   const rows = entries.map(entry => {
     const totals = payrollTotals(entry);
     return [entry.employeeNumber, entry.nameEn, entry.base, entry.housing, entry.other, totals.gross, totals.insurance,
-      ...used.map(([category]) => payrollMoney(entry.adjustments.filter(item => !item.removedAt && item.category === category).reduce((sum,item) => sum + item.amount,0))),
+      ...used.map(([category]) => payrollMoney(entry.adjustments.filter(item => activePayrollAdjustment(item) && item.category === category).reduce((sum,item) => sum + item.amount,0))),
       totals.additions,totals.deductions,totals.net].map((value,index) => index < 2 ? String(value ?? '') : Number(value).toFixed(2));
   });
   if (rows.length) rows.push([ar ? 'الإجمالي' : 'Total','',...headers.slice(2).map((_,index) => payrollMoney(rows.reduce((sum,row) => sum+Number(row[index+2]),0)).toFixed(2))]);
