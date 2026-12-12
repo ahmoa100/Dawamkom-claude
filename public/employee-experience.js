@@ -1,4 +1,11 @@
 export const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+export function attendanceStaffName(person, language) {
+ const names = language === 'ar' ? [person.nameAr,person.name,person.nameEn] : [person.nameEn,person.name,person.nameAr];
+ for (const value of names) {
+  if (typeof value === 'string' && /\p{L}/u.test(value)) return value.trim();
+ }
+ return '';
+}
 export const requestCounts = requests => ({all:requests.length,pending:requests.filter(r=>r.status==='Pending').length,completed:requests.filter(r=>r.status!=='Pending').length});
 export const filterRequests = (requests,filter) => requests.filter(r=>filter==='pending'?r.status==='Pending':filter==='completed'?r.status!=='Pending':true);
 export function availableLeave(balance) {
@@ -13,6 +20,7 @@ export const cardIcons = {
  person:'<svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M3 22v-3a9 9 0 0 1 18 0v3z"/></svg>',
  eye:'<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
  download:'<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>',
+ copy:'<svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></svg>',
  share:'<svg viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M5 12v8h14v-8"/></svg>'
 };
 export const requestIcon = type => cardIcons[type==='Missed punch'?'correction':type==='Attendance excuse'?'excuse':/leave/i.test(type)?'leave':'request'];
@@ -26,6 +34,7 @@ export function requestCardMarkup(request,{label,statusLabel,dateLabel,progress,
 export function recordedDuration(minutes,language='ar') {
  if(!Number.isFinite(minutes))return '—';
  const hours=Math.floor(Math.max(0,minutes)/60),rest=Math.floor(Math.max(0,minutes)%60);
+ if(language==='zh-CN')return hours ? `${hours}小时${rest ? rest + '分钟' : ''}` : `${rest}分钟`;
  return language==='en'?`${hours} h${rest?' '+rest+' min':''}`:`${hours} س${rest?' و'+rest+' د':''}`;
 }
 
@@ -42,4 +51,45 @@ export function employeeActionDialog(title, closeLabel, className) {
   dialog.addEventListener('close', () => dialog.remove(), {once:true});
   document.body.append(dialog);
   return dialog;
+}
+
+export function enableCommentDismiss(dialog, close = () => dialog.close()) {
+  dialog.classList.add('comment-dismissible');
+  let gesture;
+  const reset = () => {
+    gesture = undefined;
+    dialog.classList.remove('comment-swiping');
+    dialog.style.removeProperty('--comment-swipe-x');
+  };
+  dialog.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'touch' || !event.isPrimary ||
+        !dialog.contains(event.target) ||
+        event.target.closest('input,textarea,select,button,a,[contenteditable]')) return;
+    gesture = {id:event.pointerId, x:event.clientX, y:event.clientY};
+  });
+  dialog.addEventListener('pointermove', event => {
+    if (gesture?.id !== event.pointerId) return;
+    const dx = event.clientX - gesture.x;
+    const dy = event.clientY - gesture.y;
+    if (!gesture.horizontal) {
+      if (Math.hypot(dx, dy) < 12) return;
+      if (Math.abs(dx) < Math.abs(dy) * 1.5) { reset(); return; }
+      gesture.horizontal = true;
+      dialog.setPointerCapture(event.pointerId);
+      dialog.classList.add('comment-swiping');
+    }
+    dialog.style.setProperty('--comment-swipe-x', Math.max(-150, Math.min(150, dx)) + 'px');
+  });
+  dialog.addEventListener('pointerup', event => {
+    if (gesture?.id !== event.pointerId) return;
+    const dx = Math.abs(event.clientX - gesture.x);
+    const dy = Math.abs(event.clientY - gesture.y);
+    const dismiss = gesture.horizontal && dx >= Math.min(100, dialog.clientWidth * .24) && dx > dy * 1.5;
+    reset();
+    if (dismiss) close();
+  });
+  dialog.addEventListener('lostpointercapture', event => {
+    if (event.target === dialog) reset();
+  });
+  dialog.addEventListener('pointercancel', reset);
 }

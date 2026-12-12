@@ -16,12 +16,13 @@ for (const checkoutOnly of [false,true]) test(checkoutOnly ? 'HTTP checkout with
  const port=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Server startup timeout')),15000);child.stdout.on('data',v=>{const m=String(v).match(/port (\d+)/);if(m){clearTimeout(timer);resolve(m[1]);}});child.on('exit',c=>{clearTimeout(timer);reject(Error('Server exited '+c));});});
  const base=`http://127.0.0.1:${port}/company/${id}`,headers={Cookie:`dawamkom_employee=${token}; dawamkom_employee_session=${token}`};
  const session=await(await fetch(base+'/api/employee/session',{headers})).json();assert.equal(session.nextPunch,'in');assert.equal(session.punchedInAt,null);assert.equal(session.openShiftStart,null);
+ assert.deepEqual(session.punchLocationRules[session.today],{anywhere:false,sites:[{latitude:28,longitude:36,radius:100}]});
  const post=(kind=checkoutOnly?'out':'in',latitude=28)=>fetch(base+'/api/employee/punch',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({kind,latitude,longitude:36,accuracy:5})});
  if(!checkoutOnly){
    const outsideLocation=await post('out',29);assert.equal(outsideLocation.status,400);
    assert.equal((await outsideLocation.json()).error,'You are outside the approved workplace area.');
    const outside=await post('out');assert.equal(outside.status,200);
-   assert.deepEqual(await outside.json(),{saved:true,outsideTimeWindow:true});
+   assert.deepEqual(await outside.json(),{saved:true,outsideTimeWindow:true,punchTime:new Date(now).toISOString()});
  }
  const response=await post();const result=await response.json();assert.equal(response.status,200,JSON.stringify(result));assert.equal(result.saved,true);
  const repeat=await post();assert.equal(repeat.status,400);
@@ -30,7 +31,13 @@ for (const checkoutOnly of [false,true]) test(checkoutOnly ? 'HTTP checkout with
  const updated=await(await fetch(base+'/api/employee/session',{headers})).json();assert.equal(updated.nextPunch,checkoutOnly?'in':'out');if(checkoutOnly)assert.equal(updated.punchedInAt,null);else assert.ok(updated.punchedInAt);
  const savedWorkspace=JSON.parse(fs.readFileSync(path.join(dir,'.dawamkom-partners.json'),'utf8')).partners[0].workspace;
  assert.equal(savedWorkspace.rejectedPunchAttempts.length,checkoutOnly?1:3);
+ const journal=savedWorkspace.punchAttempts;
+ assert.equal(journal.length,checkoutOnly?2:4);
+ assert.equal(journal.filter(row=>row.outcome==='accepted').length,1);
+ assert.equal(journal.find(row=>row.outcome==='accepted').site,'Test workplace');
  if(!checkoutOnly) {
+   assert.equal(journal[0].outcome,'rejected');assert.equal(journal[0].latitude,29);
+   assert.equal(journal[1].outcome,'rejected');assert.equal(journal[1].awaitingShiftReview,true);
    assert.equal(savedWorkspace.rejectedPunchAttempts[0].awaitingShiftReview,undefined);
    assert.equal(savedWorkspace.rejectedPunchAttempts[1].site,'Test workplace');
    assert.equal(savedWorkspace.rejectedPunchAttempts[1].awaitingShiftReview,true);
@@ -40,6 +47,7 @@ for (const checkoutOnly of [false,true]) test(checkoutOnly ? 'HTTP checkout with
  assert.equal(attempt.site,'Test workplace');
  assert.equal(attempt.time,new Date(now).toISOString());assert.equal(attempt.reason,rejection.error);
  const saved=savedWorkspace.punches;assert.equal(saved.length,2);assert.deepEqual(saved[0],old);assert.equal(saved[1].date,'2026-11-21');assert.equal(saved[1].kind,checkoutOnly?'out':'in');
+ assert.equal(result.punchTime,saved[1].time);
  if(checkoutOnly){
    const person=savedWorkspace.staff[0],exit=structuredClone(saved[1]);
    const before=monthlyEmployeeSummary(savedWorkspace,person,'2026-11',now+7200000);assert.equal(before.workedMinutes,0);

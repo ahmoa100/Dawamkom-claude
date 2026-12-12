@@ -1,10 +1,10 @@
-import {followUpItems} from './follow-up.js';
+import {followUpItems,followUpReminderDeferred} from './follow-up.js';
 import {hasEnglishPayrollName} from './payroll-model.js';
 import {managesBranch,needsDirectManager} from './branch-roles.js';
 import {hasRolePermission} from './role-permissions.js';
 import {officialHolidaysOn} from './official-holidays.js';
 import {displayLeaveType} from './request-settings.js';
-import { effectivePeriodIds, periodBounds, periodOnDay, isScheduleRestDay, isDefaultRestDay, isFlexiblePeriod } from './work-schedule.js';
+import { checkoutClosesAt, effectivePeriodIds, periodBounds, periodOnDay, periodPunchWindow, isScheduleRestDay, isDefaultRestDay, isFlexiblePeriod } from './work-schedule.js';
 
 export const normalizeSearch = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase()
   .replace(/[\u064b-\u065f\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
@@ -15,19 +15,68 @@ export function approvedAttendanceLeaves(workspace, person) {
   const historical=(person.historicalLeave??[]).filter(item=>item.source==='jisr');
   return [...current,...historical];
 }
+function leaveOnDay(leaves, day) {
+  return leaves.filter(leave => leave.date <= day && (leave.end ?? leave.date) >= day);
+}
 export function approvedLeaveTypesOn(workspace, staffId, day) {
   const person=workspace.staff?.find(item=>item.id===staffId)??{id:staffId};
-  return [...new Set(approvedAttendanceLeaves(workspace,person).filter(request=>
-    request.date<=day && (request.end??request.date)>=day).map(request=>displayLeaveType(request.type)))];
+  return [...new Set(leaveOnDay(approvedAttendanceLeaves(workspace,person),day).map(request=>displayLeaveType(request.type)))];
 }
 
-function hasApprovedEarlyDeparture(workspace, staffId, day) {
-  return (workspace.requests ?? []).some(request => request.staffId === staffId && request.date === day &&
-    request.type === 'Attendance excuse' && request.excuseType === 'Early departure' && request.status === 'Approved');
+function approvedDeparturesByShift(requests, staffId, day, ranges) {
+  const departures = new Map();
+  for (const request of requests ?? []) {
+    if (request.staffId !== staffId || request.date !== day || request.status !== 'Approved' ||
+        request.type !== 'Attendance excuse' || request.excuseType !== 'Early departure') continue;
+    if (!ranges.length) { departures.set(null,null); continue; }
+    // Older permissions without a time cover the last shift of the workday.
+    const at = Date.parse(day + 'T' + request.excuseTime + ':00+03:00');
+    const range = !request.excuseTime ? ranges.reduce((last, item) => item.end > last.end ? item : last) :
+      ranges.find(({start,end}) => [at, at + 86400000].some(time => time > start && time <= end)) ??
+      ranges.find(({start}) => at === start);
+    if (!range) continue;
+    if (!request.excuseTime) {
+      if (!departures.has(range.start)) departures.set(range.start,null);
+      continue;
+    }
+    const departureAt = at < range.start ? at + 86400000 : at;
+    departures.set(range.start,Math.min(departures.get(range.start) ?? Infinity,departureAt));
+  }
+  return departures;
 }
 
-const attendanceStatusOrder = new Map(['Present', 'Working', 'Incomplete record', 'Absent',
-  'Awaiting clock-in', 'Not started', 'Approved leave', 'Not required'].map((status, index) => [status, index]));
+export function approvedEarlyDepartureStarts(requests, staffId, day, ranges) {
+  return new Set(approvedDeparturesByShift(requests,staffId,day,ranges).keys());
+}
+
+function approvedArrivalsByShift(requests, staffId, day, ranges, excuseType = 'Late arrival') {
+  const arrivals = new Map();
+  for (const request of requests ?? []) {
+    if (request.staffId !== staffId || request.date !== day || request.status !== 'Approved' ||
+        request.type !== 'Attendance excuse' || request.excuseType !== excuseType) continue;
+    if (!request.excuseTime) {
+      if (ranges.length === 1 && !arrivals.has(ranges[0].start)) arrivals.set(ranges[0].start, ranges[0].start);
+      continue;
+    }
+    const at = Date.parse(day + 'T' + request.excuseTime + ':00+03:00');
+    const matches = ranges.flatMap(({start,end}) => [at,at + dayMs]
+      .filter(time => time >= start && time < end).map(time => ({start,time})));
+    if (matches.length !== 1) continue;
+    const {start,time} = matches[0];
+    arrivals.set(start, Math.min(arrivals.get(start) ?? Infinity,time));
+  }
+  return arrivals;
+}
+
+function arrivalPermissionCoversCheckout({records, start, end}, permissions, now) {
+  const approvedAt = permissions.get(start);
+  if (approvedAt === undefined || now < end || records.length !== 1 || records[0].kind !== 'out') return false;
+  const checkout = Date.parse(records[0].time);
+  return checkout >= approvedAt && checkout <= now;
+}
+
+const attendanceStatusOrder = new Map(['Present', 'Present with permission', 'Approved attendance permission', 'Working', 'Incomplete record', 'Insufficient hours', 'Absent',
+  'Between shifts', 'Awaiting clock-in', 'Not started', 'Approved leave', 'Not required'].map((status, index) => [status, index]));
 
 export function compareAttendanceRows(a, b, sort) {
   if (sort === 'status') return (attendanceStatusOrder.get(a.status) ?? attendanceStatusOrder.size) -
@@ -43,40 +92,175 @@ export function compareAttendanceRows(a, b, sort) {
   return a.scheduled.length - b.scheduled.length;
 }
 
-// A displayed absence is final only when every scheduled attendance window is over.
-export function attendanceState(workspace, person, day, now = Date.now()) {
-  const periods = new Map((workspace.workPeriods ?? []).map(period => [period.id, period]));
-  const shifts = effectivePeriodIds(workspace, person, day).map(id => periodOnDay(periods.get(id),day)).filter(Boolean);
-  const records = (workspace.punches ?? []).filter(record => record.staffId === person.id && record.date === day)
-    .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
-  // Include an overnight clock-out belonging to the previous day's clock-in.
-  const lastIn = records.findLast(record => record.kind === 'in');
-  const all = (workspace.punches ?? []).filter(record => record.staffId === person.id);
-  const laterOut = lastIn && all.some(record => record.kind === 'out' && Date.parse(record.time) > Date.parse(lastIn.time) &&
-    Date.parse(record.time) - Date.parse(lastIn.time) <= 86400000);
-  const windows = shifts.map(period => ({ ...periodBounds(period, day), period }));
-  const begins = Math.min(...windows.map(window => window.start));
-  const ends = Math.max(...windows.map(window => window.end + (window.period.departure?.after ?? 0) * 60000));
-  if (records.length) {
-    if (lastIn && !laterOut) {
-      if (now <= ends || !windows.length) return 'Working';
-      const finalShift = windows.reduce((latest, window) => window.end >= latest.end ? window : latest);
-      const arrived = Date.parse(lastIn.time);
-      if ((lastIn.shiftStart != null ? lastIn.shiftStart === finalShift.start :
-        arrived >= finalShift.start - (finalShift.period.arrival?.before ?? 60) * 60000 && arrived <= finalShift.end) &&
-        hasApprovedEarlyDeparture(workspace, person.id, day)) return 'Present';
-      return 'Incomplete record';
+const minute = 60000;
+const dayMs = 86400000;
+const riyadhDate = time => new Date(time + 3 * 3600000).toISOString().slice(0,10);
+
+// Build a read-only attendance index for this employee. Stored shift starts take
+// precedence even when a schedule has subsequently changed.
+export function attendanceReader(workspace, person, staffPunches) {
+  const periods = new Map((workspace.workPeriods ?? []).map(p => [p.id,p]));
+  const schedules = new Map();
+  const buckets = new Map();
+  const leaves = approvedAttendanceLeaves(workspace,person);
+  const approved = (workspace.requests ?? []).filter(r => r.staffId === person.id && r.status === 'Approved');
+  function schedule(day) {
+    if (!schedules.has(day)) {
+      const ranges = effectivePeriodIds(workspace,person,day).map(id => periodOnDay(periods.get(id),day)).filter(Boolean).map(period => {
+        const {start,end} = periodBounds(period,day);
+        return {...periodPunchWindow(period,start,end),period};
+      });
+      schedules.set(day,ranges);
     }
-    if (!lastIn) return 'Incomplete record';
-    return 'Present';
+    return schedules.get(day);
   }
-  const holidays=officialHolidaysOn(workspace,person,day);
-  if(holidays.length)return holidays.map(h=>h.name).join(' / ');
-  if (approvedLeaveTypesOn(workspace, person.id, day).length) return 'Approved leave';
-  if (!windows.length) return 'Not required';
-  if (now < begins) return 'Not started';
-  if (now <= ends) return 'Awaiting clock-in';
-  return 'Absent';
+  for (const punch of staffPunches ?? workspace.punches ?? []) {
+    if (punch.staffId !== person.id || !['in','out'].includes(punch.kind)) continue;
+    const at = Date.parse(punch.time);
+    if (!Number.isFinite(at)) continue;
+    const day = Number.isFinite(punch.shiftStart) ? riyadhDate(punch.shiftStart) : punch.date || riyadhDate(at);
+    if (!buckets.has(day)) buckets.set(day,[]);
+    buckets.get(day).push(punch);
+  }
+  const assignments = new Map();
+  function assignment(punch,day) {
+    if (Number.isFinite(punch.shiftStart)) return {day,start:punch.shiftStart};
+    if (assignments.has(punch)) return assignments.get(punch);
+    const at = Date.parse(punch.time), isIn = punch.kind === 'in';
+    const ranges = schedule(day);
+    const candidates = [-1,0,1].flatMap(offset => {
+      const date = new Date(Date.parse(day)+offset*dayMs).toISOString().slice(0,10);
+      return schedule(date).filter(r => isIn ? at >= r.arrivalStart && at <= r.arrivalEnd : at >= r.departureStart && at <= r.departureEnd)
+        .map(r => ({day:date,start:r.start}));
+    });
+    const fallback = isIn && ranges.length === 1 && at <= ranges[0].end ? ranges[0].start : null;
+    const match = candidates.length === 1 ? candidates[0] : {day,start:candidates.length ? null : fallback};
+    assignments.set(punch,match);
+    return match;
+  }
+  return function read(day, now = Date.now()) {
+    const ranges = schedule(day);
+    const groups = new Map(ranges.map(r => [r.start,{...r,records:[]}]));
+    const records = [];
+    for (const offset of [-1,0,1]) {
+      const date = new Date(Date.parse(day)+offset*dayMs).toISOString().slice(0,10);
+      for (const punch of buckets.get(date) ?? []) {
+        const match = assignment(punch,date);
+        if (match.day !== day) continue;
+        if (!groups.has(match.start)) groups.set(match.start,{start:match.start,records:[]});
+        groups.get(match.start).records.push(punch);
+        records.push(punch);
+      }
+    }
+    const byTime = (a,b) => Date.parse(a.time)-Date.parse(b.time);
+    records.sort(byTime);
+    const excused = approvedDeparturesByShift(approved,person.id,day,ranges);
+    const approvedArrivals = approvedArrivalsByShift(approved,person.id,day,ranges);
+    const approvedDuringWork = approvedArrivalsByShift(approved,person.id,day,ranges,'During work');
+    const missingKinds = new Set();
+    let elapsed = 0;
+    for (const group of groups.values()) {
+      const rows = group.records.sort(byTime);
+      group.arrival = rows.find(r => r.kind === 'in');
+      group.departure = rows.findLast(r => r.kind === 'out');
+      const hasApprovedDeparture = excused.has(group.start);
+      group.arrivalWithPermission = Boolean(group.arrival && approvedArrivals.has(group.start) &&
+        Date.parse(group.arrival.time) > group.start + (group.period?.arrival?.grace ?? 0) * minute);
+      group.departureWithPermission = Boolean(group.departure && hasApprovedDeparture &&
+        Date.parse(group.departure.time) < group.end);
+      let open = null, orphanExit = false;
+      group.elapsed = 0;
+      for (const row of rows) {
+        const at = Date.parse(row.time);
+        if (row.kind === 'in') { open ??= at; continue; }
+        if (open === null || at-open > dayMs) { orphanExit = true; continue; }
+        group.elapsed += group.flexible ? Math.max(0,Math.min(at,group.end)-Math.max(open,group.start)) : at-open;
+        open = null;
+      }
+      if (group.start === null && ranges.length) group.elapsed = 0;
+      elapsed += group.elapsed;
+      const paired = Boolean(group.arrival && group.departure && open === null && !orphanExit);
+      group.shortfall = paired && group.flexible ? Math.max(0,(group.period.duration ?? 0)-Math.floor(group.elapsed/minute)) : 0;
+      group.duringWorkExcused = !group.arrival && approvedDuringWork.has(group.start) && now >= group.start;
+      const checkedOutWithPermission = group.duringWorkExcused && group.departure && Date.parse(group.departure.time) <= now;
+      group.arrivalExcused = Boolean(checkedOutWithPermission || arrivalPermissionCoversCheckout(group,approvedArrivals,now));
+      const recordedEnd = group.period ? undefined : rows.find(r => Number.isFinite(r.shiftEnd))?.shiftEnd;
+      const shiftEnd = group.end ?? recordedEnd ?? (ranges.length === 1 ? ranges[0].end : undefined);
+      const dayEnd = Date.parse(day+'T00:00:00+03:00')+dayMs;
+      const closesAt = open === null && (orphanExit || group.shortfall) ? shiftEnd : checkoutClosesAt(group,shiftEnd);
+      group.closed = now >= (closesAt ?? dayEnd);
+      group.excused = hasApprovedDeparture && paired;
+      group.departureExcused = hasApprovedDeparture && !group.departure && !group.closed;
+      if (hasApprovedDeparture && group.arrival && Number.isFinite(excused.get(group.start))) group.approvedDepartureAt = excused.get(group.start);
+      group.complete = group.excused || group.arrivalExcused || paired && group.shortfall === 0 && (group.start !== null || !ranges.length);
+      group.issue = !group.complete && group.closed && !group.duringWorkExcused;
+      const working = open !== null && open <= now && Number.isFinite(group.start) && group.start <= now && !group.closed && !orphanExit;
+      group.status = group.excused ? 'excused' : group.complete ? 'complete' :
+        group.issue ? (group.shortfall ? 'shortfall' : 'incomplete') : working ? 'working' : 'pending';
+      if (group.issue && rows.length) {
+        if (orphanExit) missingKinds.add('in');
+        if (open !== null) missingKinds.add('out');
+      }
+    }
+    const shifts = [...groups.values()];
+    const dayLeaves = leaveOnDay(leaves,day);
+    const leave = dayLeaves.length > 0;
+    const leaveTypes = [...new Set(dayLeaves.map(item => item.type).filter(type => typeof type === 'string' && type.trim()))];
+    const holidays = officialHolidaysOn(workspace,person,day);
+    const allClosed = shifts.length && shifts.every(g => now > (g.departureEnd ?? -Infinity));
+    const complete = records.length > 0 && shifts.every(g => g.complete || !g.records.length &&
+      (g.duringWorkExcused || leave || holidays.length || person.attendanceExempt));
+    const withPermission = complete && shifts.some(g => g.excused || g.duringWorkExcused);
+    let status;
+    if (records.length) {
+      if (complete) status = withPermission ? 'Present with permission' : 'Present';
+      else if (shifts.some(g => g.status === 'incomplete' && (g.records.length || !leave && !holidays.length && !person.attendanceExempt))) status = 'Incomplete record';
+      else if (shifts.some(g => g.status === 'shortfall')) status = 'Insufficient hours';
+      else if (shifts.some(g => g.status === 'working')) status = 'Working';
+      else if (shifts.some(g => g.complete) && shifts.filter(g => !g.complete).every(g => !g.records.length && now < g.start)) status = 'Between shifts';
+      else status = 'Awaiting clock-in';
+    }
+    else if (holidays.length) status = holidays.map(h => h.name).join(' / ');
+    else if (leave) status = 'Approved leave';
+    else if (!ranges.length || person.attendanceExempt) status = 'Not required';
+    else if (shifts.some(g => g.duringWorkExcused) && shifts.every(g => g.duringWorkExcused || now < g.arrivalStart))
+      status = 'Approved attendance permission';
+    else if (allClosed) status = 'Absent';
+    else status = ranges.every(r => now < r.start) ? 'Not started' : 'Awaiting clock-in';
+    let required = 0, late = 0, excusedLate = 0, early = 0, excusedEarly = 0;
+    const lateExcuse = approved.some(r => r.date === day && r.type === 'Attendance excuse' && r.excuseType === 'Late arrival');
+    if (!leave) for (const shift of shifts) {
+      if (!shift.period) continue;
+      required += shift.flexible ? (shift.period.duration ?? (shift.end-shift.start)/minute)*minute : shift.end-shift.start;
+      if (shift.flexible) continue;
+      const arrivedLate = shift.arrival ? Math.max(0, Date.parse(shift.arrival.time)-shift.start) : 0;
+      const leftEarly = shift.departure ? Math.max(0, shift.end-Date.parse(shift.departure.time)) : 0;
+      if (lateExcuse) excusedLate += arrivedLate; else late += arrivedLate;
+      if (excused.has(shift.start)) excusedEarly += leftEarly; else early += leftEarly;
+    }
+    return {records,shifts,ranges,status,complete,withPermission,hasApprovedLateArrival:lateExcuse,leave,leaveTypes,holidays,required,late,excusedLate,early,excusedEarly,missingKinds:[...missingKinds],workedMinutes:Math.floor(elapsed/minute)};
+  };
+}
+
+export function attendanceCardState(day, employee, now) {
+  const absent = new Set(), waiting = new Set(), upcoming = new Set(), attended = new Set();
+  if (!day.leave && !day.holidays.length && !employee.attendanceExempt) for (const shift of day.shifts) {
+    // Saved punches still belong to their original shift after schedule edits.
+    const arrived = shift.records.some(punch => punch.kind === 'in' && Date.parse(punch.time) <= now);
+    if (arrived || shift.arrivalExcused) attended.add(shift);
+    else if (!shift.period || shift.duringWorkExcused) continue;
+    else if (now > shift.arrivalEnd) absent.add(shift);
+    else if (now >= shift.arrivalStart) waiting.add(shift);
+    else upcoming.add(shift);
+  }
+  const scheduledStatus = day.status === 'Not started' && waiting.size ? 'Awaiting clock-in' : day.status;
+  const status = !absent.size ? scheduledStatus : !attended.size ? 'Absent' :
+    [...attended].some(shift => shift.status === 'working') ? 'Working' : 'Incomplete record';
+  return {status, absent, waiting, upcoming};
+}
+
+export function attendanceState(workspace, person, day, now = Date.now()) {
+  return attendanceReader(workspace,person)(day,now).status;
 }
 
 export function bankPaymentIssues(entries, bank) {
@@ -130,7 +314,8 @@ export function homeReviewGroups(workspace,{viewer=null,owner=false,requestConte
    if(officialHolidaysOn(workspace,person,day).length||(workspace.requests??[]).some(r=>r.staffId===person.id&&r.status==='Approved'&&(workspace.leaveTypes??[]).includes(r.type)&&r.date<=day&&(r.end??r.date)>=day))continue;
    const periods=effectivePeriodIds(workspace,person,day).map(id=>periodOnDay((workspace.workPeriods??[]).find(p=>p.id===id),day)).filter(Boolean);
    const ranges=periods.map(period=>({...periodBounds(period,day),period,records:[]}));
-   const excusedEnd=hasApprovedEarlyDeparture(workspace,person.id,day)?Math.max(...ranges.map(range=>range.end)):null;
+   const excusedStarts=approvedEarlyDepartureStarts(workspace.requests,person.id,day,ranges);
+   const approvedArrivals=approvedArrivalsByShift(workspace.requests,person.id,day,ranges);
    for(const punch of staffPunches){
     if(punch.shiftStart!=null&&punchDay(punch)!==day)continue;
     const assigned=ranges.find(range=>range.start===punch.shiftStart);
@@ -151,15 +336,15 @@ export function homeReviewGroups(workspace,{viewer=null,owner=false,requestConte
      if(arrival)records.push(arrival);
     }
    }
-   if(ranges.some(({end,period,records})=>{
-    const expiry=isFlexiblePeriod(period)?end:end+(period.departure?.after??60)*60000;
-    if(now<=expiry)return false;
-    const entered=records.some(p=>p.kind==='in'),departed=records.some(p=>p.kind==='out');
-    return entered!==departed&&!(entered&&end===excusedEnd);
+   if(ranges.some(({start,end,records})=>{
+    const last=records.reduce((latest,punch)=>!latest||Date.parse(punch.time)>=Date.parse(latest.time)?punch:latest,null);
+    if(last?.kind==='in')return now>=end&&!excusedStarts.has(start);
+    return now>=end&&last?.kind==='out'&&!records.some(p=>p.kind==='in')&&
+      !arrivalPermissionCoversCheckout({start,end,records},approvedArrivals,now);
    }))add('punches',{...base,id:person.id+':'+day,date:day,href:'#attendance'});
   }
  }
- const follows=followUpItems(workspace,today,owner?null:viewer).filter(i=>i.status!=='completed');
+ const follows=followUpItems(workspace,today,owner?null:viewer).filter(i=>i.status!=='completed'&&!followUpReminderDeferred(i));
  for(const item of follows){
   if(item.kind==='staff'&&allowed.has(item.staffId))add('staff',{...item,href:'#staff/'+encodeURIComponent(item.staffId)+'/personal'});
   if(['document','residence','work-permit'].includes(item.kind)&&item.expiresOn&&(item.kind==='document'||allowed.has(item.staffId)))add('documents',{...item,href:'#followup'});

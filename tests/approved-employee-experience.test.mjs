@@ -1,9 +1,18 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {requestCounts,filterRequests,availableLeave,requestCardMarkup,recordedDuration} from '../public/employee-experience.js';
+import {attendanceStaffName,requestCounts,filterRequests,availableLeave,requestCardMarkup,recordedDuration} from '../public/employee-experience.js';
 import {approvalRequestTypes,browserApprovalMembers,beginBrowserApproval,decideBrowserApproval} from '../public/browser-approval.js';
 import {employeeRequestTypes} from '../public/request-settings.js';
 import {permissionsFor,rolePermissionGroups} from '../public/role-permissions.js';
 import {followUpItems,assignFollowUp,receiveFollowUp,updateFollowUp} from '../public/follow-up.js';
+test('team attendance selects a readable employee name in either interface language',()=>{
+ const person={nameAr:' اسم تجريبي ',name:'Default Name',nameEn:'English Name'};
+ assert.equal(attendanceStaffName(person,'ar'),'اسم تجريبي');
+ assert.equal(attendanceStaffName(person,'en'),'English Name');
+ assert.equal(attendanceStaffName({...person,nameAr:'\u200f',name:'…'},'ar'),'English Name');
+ assert.equal(attendanceStaffName({nameAr:'اسم تجريبي',nameEn:' '},'en'),'اسم تجريبي');
+ assert.equal(attendanceStaffName({name:'Default Name'},'ar'),'Default Name');
+ assert.equal(attendanceStaffName({nameAr:'\u200f',name:' ',nameEn:null},'ar'),'');
+});
 test('request filters count each real status once and cards escape untrusted labels',()=>{
  const rows=[{status:'Pending'},{status:'Approved'},{status:'Declined'},{status:'Cancelled'}];assert.deepEqual(requestCounts(rows),{all:4,pending:1,completed:3});assert.equal(filterRequests(rows,'completed').length,3);assert.equal(filterRequests(rows,'pending').length,1);assert.equal(rows.length,4);
  const html=requestCardMarkup({type:'Missed punch',status:'Pending'},{label:'<img onerror=bad>',statusLabel:'Pending',dateLabel:'21/11/2026',progress:'<script>bad</script>'});assert.doesNotMatch(html,/<img|<script/);assert.match(html,/&lt;img/);
@@ -21,6 +30,11 @@ test('browser approval revocation takes effect immediately and rejection does no
 test('follow-up permission independently controls receiving, assigning and closing within a branch',()=>{
  const w=fixture(),manager=w.staff[3],hr=w.staff[1],today='2026-11-22';const task=followUpItems(w,today).find(i=>i.staffId==='s');assert.ok(rolePermissionGroups.flatMap(g=>g[2]).some(p=>p[0]==='tasks'&&p[1].includes('مركز المتابعة')));assignFollowUp(w,{itemId:task.id,assigneeId:hr.id},manager,today);
  w.rolePermissions.HR.values.tasks=false;assert.throws(()=>receiveFollowUp(w,{itemId:task.id,expectedVersion:1},hr,today),/permission/);assert.throws(()=>updateFollowUp(w,{itemId:task.id,operation:'details',assigneeId:hr.id,status:'completed',dueOn:null},hr,today),/permission/);w.rolePermissions.HR.values.tasks=true;
- const r=receiveFollowUp(w,{itemId:task.id,expectedVersion:1},hr,today);assert.equal(r.status,'in-progress');assert.throws(()=>updateFollowUp(w,{itemId:task.id,operation:'details',assigneeId:'h2',status:'new',dueOn:null},hr,today),/authorized/);assert.equal(updateFollowUp(w,{itemId:task.id,operation:'details',expectedVersion:r.version,assigneeId:hr.id,status:'completed',dueOn:null},hr,today).status,'completed');
+ const r=receiveFollowUp(w,{itemId:task.id,expectedVersion:1},hr,today);assert.equal(r.status,'in-progress');assert.throws(()=>updateFollowUp(w,{itemId:task.id,operation:'details',assigneeId:'h2',status:'new',dueOn:null},hr,today),/authorized/);assert.throws(()=>updateFollowUp(w,{itemId:task.id,operation:'details',expectedVersion:r.version,assigneeId:hr.id,status:'completed',dueOn:null},hr,today),/submit.*approval/);
+ const delivery=updateFollowUp(w,{itemId:task.id,operation:'submit-delivery',expectedVersion:r.version},hr,today);
+ assert.equal(delivery.status,'in-progress');
+ assert.equal(delivery.delivery.reviewerId,manager.id);
+ assert.throws(()=>updateFollowUp(w,{itemId:task.id,operation:'approve-delivery',expectedVersion:delivery.version},hr,today),/approval|approve/i);
+ assert.equal(updateFollowUp(w,{itemId:task.id,operation:'approve-delivery',expectedVersion:delivery.version},manager,today).status,'completed');
  assert.equal(permissionsFor(w,'Employee').tasks,false);
 });
