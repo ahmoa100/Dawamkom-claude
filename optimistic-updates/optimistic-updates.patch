@@ -1,0 +1,1201 @@
+diff --git a/public/app.js b/public/app.js
+index cec9a42..fdda7dd 100644
+--- a/public/app.js
++++ b/public/app.js
+@@ -2,6 +2,7 @@ import {attachTicketMentions} from './ticket-mentions.js';
+ import {punchMessages} from './punch-feedback.js';
+ import {enableCommentDismiss} from './employee-experience.js';
+ import {beginSaveControl, saveInBackground, ticketClosureDialog} from './background-save.js';
++import {sendWithRetry, showSaveFailure, isRetryable} from './optimistic-save.js';
+ import {approvalRequestTypes,canReviewBrowserRequest,browserRequestAlerts} from './browser-approval.js';
+ import {documentReminderDays, documentExpiryStatus} from './notification-preferences.js';
+ import {documentAlertPresenter} from './document-alert-popup.js';
+@@ -119,22 +120,43 @@ function say(message, error = false) {
+   clearTimeout(toastTimer);
+   toastTimer = setTimeout(() => { toast.hidden = true; }, 6000);
+ }
++// Small pure helpers that describe a change on a copy of the workspace.
++const withItems=(workspace,key,update)=>({...workspace,[key]:update(workspace[key]??[])});
++const withSetting=(workspace,key,patch)=>({...workspace,[key]:{...workspace[key],...patch}});
+ const activationLinks=new Map();
+ let activationExpiryTimer;
+ const recentInvitations = new Map();
+-async function save(action, body, { refreshView = true, signal } = {}) {
+-  const originalHash = location.hash;
+-  const openDialogs = new Set(document.querySelectorAll('dialog[open]'));
+-  const response = await saveInBackground(companyPrefix + '/api/' + action, {
++// Changes waiting for the server. While any exist, every server reply is
++// treated as the confirmed base and the waiting changes are drawn on top.
++const pendingChanges = [];
++let confirmedState = null;
++let optimisticQueue = Promise.resolve();
++function withPendingChanges(base) {
++  return pendingChanges.reduce((current, change) => {
++    try { return change.apply(current) ?? current; } catch { return current; }
++  }, base);
++}
++function acceptServerState(next) {
++  if (!pendingChanges.length) { confirmedState = null; state = next; return; }
++  confirmedState = next;
++  state = withPendingChanges(next);
++}
++async function sendSave(action, body, signal) {
++  const response = await sendWithRetry(companyPrefix + '/api/' + action, {
+     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
+   });
+   const result = await response.json().catch(() => null);
+   if (!result) {
+     const error = new Error('The server did not confirm the change. Refresh and check before retrying.');
+     error.unconfirmedSave = true;
++    error.retryable = response.status >= 500;
+     throw error;
+   }
+-  if (!response.ok) throw new Error(result.error || 'The server did not confirm the change. Refresh and check before retrying.');
++  if (!response.ok) throw Object.assign(new Error(result.error || 'The server did not confirm the change. Refresh and check before retrying.'),
++    {retryable: response.status >= 500 || response.status === 429});
++  return result;
++}
++function adoptSaveResult(result) {
+   const invitation=result.invitation;
+   if(invitation?.url){
+     const person=invitation.staffId?result.staff?.find(item=>item.id===invitation.staffId):result.partners?.find(item=>invitation.url.includes('/company/'+item.id+'/activate'));
+@@ -145,9 +167,48 @@ async function save(action, body, { refreshView = true, signal } = {}) {
+     const report = result.issuedReports.find(item=>item.id===result.issuedReport.id);
+     if (report) state = {...state,issuedReports:[report,...(state.issuedReports??[]).filter(item=>item.id!==report.id)]
+       .sort((first,second)=>second.createdAt.localeCompare(first.createdAt))};
+-  } else state = result;
+-  if (refreshView && location.hash === originalHash &&
+-      [...document.querySelectorAll('dialog[open]')].every(dialog => openDialogs.has(dialog))) render();
++  } else acceptServerState(result);
++}
++// optimistic: (state) => next state drawn immediately. The call then returns
++// at once; the save continues in the background with quiet retries, and the
++// screen goes back to the confirmed data (plus a retry notice) only if every
++// retry fails. "confirmed" is a message shown once the server has confirmed.
++async function save(action, body, { refreshView = true, signal, optimistic, confirmed } = {}) {
++  const originalHash = location.hash;
++  const openDialogs = new Set(document.querySelectorAll('dialog[open]'));
++  const redraw = () => {
++    if (refreshView && location.hash === originalHash &&
++        [...document.querySelectorAll('dialog[open]')].every(dialog => openDialogs.has(dialog))) render();
++  };
++  if (optimistic) {
++    let next;
++    try { next = optimistic(state); } catch { next = undefined; }
++    if (next) {
++      const change = {apply: optimistic};
++      if (!pendingChanges.length) confirmedState = state;
++      pendingChanges.push(change);
++      state = next;
++      if (refreshView) render();
++      const settle = () => { pendingChanges.splice(pendingChanges.indexOf(change), 1); };
++      const job = optimisticQueue.then(() => sendSave(action, body, signal)).then(result => {
++        settle();
++        adoptSaveResult(result);
++        redraw();
++        if (confirmed) say(confirmed);
++      }, error => {
++        settle();
++        acceptServerState(confirmedState ?? state);
++        if (location.hash === originalHash) render();
++        showSaveFailure(t(error.message), isRetryable(error) ? () => { void save(action, body, { refreshView, optimistic, confirmed }); } : null);
++      });
++      optimisticQueue = job;
++      return {optimistic: true};
++    }
++  }
++  const result = await sendSave(action, body, signal);
++  adoptSaveResult(result);
++  redraw();
++  if (confirmed) say(confirmed);
+   return result;
+ }
+ function requestRows(items, decisions = false) {
+@@ -307,7 +368,8 @@ function mountDirectManagerAssignment(dialog,list,L){
+    if(!staffIds.length||!manager||submit.disabled)return;
+    for(const control of [all,managerId,submit,...checks])control.disabled=true;
+    try{
+-     await save('staff/assign-direct-manager',{staffIds,managerId:manager});
++     const chosen=new Set(staffIds);
++     await save('staff/assign-direct-manager',{staffIds,managerId:manager},{optimistic:workspace=>withItems(workspace,'staff',staff=>staff.map(person=>chosen.has(person.id)?{...person,managerId:manager}:person))});
+      dialog.close();
+      say(L('تم إسناد المدير المباشر','Direct manager assigned'));
+    }catch(error){
+@@ -1544,7 +1606,7 @@ async function openStaffDraft(id){
+   if(response?.ok){
+     const latest=await response.json().catch(()=>null);
+     if(latest?.staffDrafts?.some(person=>person.id===id)||latest?.staff?.some(person=>person.id===id)){
+-      state=latest;
++      acceptServerState(latest);
+       location.hash=route;
+       return;
+     }
+@@ -2464,39 +2526,45 @@ const approvalTypeLabels = { 'Device change':'Browser change request',
+ };
+ let requestSettingsTab = 'requests';
+ const pendingRequestPreferences = new Map();
++const requestPreferenceQueues = new Map();
+ function requestPreferenceSwitch(type, enabled) {
+   const pending = pendingRequestPreferences.has(type);
+   return '<button type="button" role="switch" class="leave-switch" aria-label="'+esc(t(type))+
+     '" aria-checked="'+(pendingRequestPreferences.get(type) ?? enabled)+'" data-request-preference="'+esc(type)+'"'+
+-    (pending ? ' aria-busy="true" disabled' : '')+'><span></span></button>';
+-}
+-async function toggleRequestPreference(type, enabled) {
+-  if (pendingRequestPreferences.has(type)) return;
+-  const updateSwitches = (checked, pending) => {
+-    for (const control of document.querySelectorAll('[data-request-preference="'+CSS.escape(type)+'"]')) {
+-      control.setAttribute('aria-checked',String(checked));
+-      control.disabled = pending;
+-      if (pending) control.setAttribute('aria-busy','true');
+-      else control.removeAttribute('aria-busy');
+-    }
++    (pending ? ' data-save-queued' : '')+'><span></span></button>';
++}
++// The switch moves at once and stays usable; saves for the same request type
++// go out one after another so the last tap always wins on the server too.
++function toggleRequestPreference(type, enabled) {
++  const confirmed = effectiveRequestPreferences(state)[type];
++  const updateSwitches = checked => {
++    for (const control of document.querySelectorAll('[data-request-preference="'+CSS.escape(type)+'"]')) control.setAttribute('aria-checked',String(checked));
+   };
++  const ticket = Symbol();
+   pendingRequestPreferences.set(type,enabled);
+-  updateSwitches(enabled,true);
+-  try {
+-    const response = await saveInBackground(companyPrefix+'/api/request-preferences',{
++  requestPreferenceQueues.set(type+':latest',ticket);
++  updateSwitches(enabled);
++  const previous = requestPreferenceQueues.get(type) ?? Promise.resolve();
++  const job = previous.then(async () => {
++    const response = await sendWithRetry(companyPrefix+'/api/request-preferences',{
+       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type,enabled,compact:true}),
+     });
+-    const result = await response.json();
+-    if (!response.ok) throw new Error(result.error);
++    const result = await response.json().catch(() => ({}));
++    if (!response.ok) throw Object.assign(new Error(result.error || 'The server did not confirm the change. Refresh and check before retrying.'),{retryable:response.status>=500});
+     const checked = result.preference?.enabled ?? effectiveRequestPreferences(result)[type];
+     state.requestPreferences = {...state.requestPreferences,[type]:checked};
+     if (checked !== enabled) say(language === 'ar' ? 'هذا الطلب معطّل في إعدادات المنشأة.' : 'This request is disabled in company settings.',true);
+-  } catch (error) {
+-    say(error.message,true);
+-  } finally {
++  }).catch(error => {
++    if (requestPreferenceQueues.get(type+':latest') !== ticket) return;
++    state.requestPreferences = {...state.requestPreferences,[type]:confirmed};
++    showSaveFailure(t(error.message), isRetryable(error) ? () => toggleRequestPreference(type, enabled) : null);
++  }).finally(() => {
++    if (requestPreferenceQueues.get(type+':latest') !== ticket) return;
+     pendingRequestPreferences.delete(type);
+-    updateSwitches(effectiveRequestPreferences(state)[type],false);
+-  }
++    requestPreferenceQueues.delete(type);
++    updateSwitches(effectiveRequestPreferences(state)[type]);
++  });
++  requestPreferenceQueues.set(type, job);
+ }
+ function requestAndLeaveSettings() {
+   const tabs = '<div class="schedule-tabs" role="group" aria-label="' + esc(t('Request and leave settings')) + '">' +
+@@ -2548,7 +2616,7 @@ document.addEventListener('click',event=>{
+        const submit=e.submitter;
+        if(submit)submit.textContent=L('جارٍ الحفظ…','Saving…');
+        try {
+-         const response=await saveInBackground(companyPrefix+'/api/request-preferences',{
++         const response=await sendWithRetry(companyPrefix+'/api/request-preferences',{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
+          });
+          const result=await response.json();
+@@ -3724,7 +3792,8 @@ document.addEventListener('click',event=>{
+   const toggle=event.target.closest('[data-holiday-toggle]');
+   if(toggle){const id=toggle.dataset.holidayToggle,current={...holidaySettings(state)[id],days:holidaySettings(state)[id].days??holidayDefaultDays[id]};
+     if(!current.enabled&&current.days===null){editOfficialHoliday(id);return;}
+-    run(toggle,()=>save('official-holidays',{id,days:current.days,enabled:!current.enabled}));
++    run(toggle,()=>save('official-holidays',{id,days:current.days,enabled:!current.enabled},{optimistic:workspace=>({...workspace,
++      officialHolidaySettings:{...workspace.officialHolidaySettings,[id]:{...workspace.officialHolidaySettings?.[id],days:current.days,enabled:!current.enabled}}})}));
+   }
+ });
+ let editingLocationId, additionalLocationId;
+@@ -5107,7 +5176,7 @@ function renderBulkFollowUp(entries,options){
+  const dialog=document.createElement('dialog');dialog.className='catalog-dialog';
+  dialog.innerHTML='<header><h2>'+L('إسناد الكل','Assign all')+'</h2><button type="button" class="button secondary compact" data-close aria-label="'+t('Close')+'">×</button></header><p>'+L('إسناد المهام المعروضة غير المكتملة: ','Assign displayed incomplete tasks: ')+'<bdi>'+entries.length+'</bdi></p><p class="hint">'+L('سيتم تغيير المسؤول للمهام المعروضة فقط، مع الاحتفاظ بمواعيدها وحالاتها.','Only displayed tasks will be reassigned. Deadlines and statuses are preserved.')+'</p>'+(people.length?'<form><label>'+L('إسناد إلى','Assign to')+'<select name="assigneeId" required><option value="">'+L('اختر الإداري','Choose administrator')+'</option>'+people.map(p=>'<option value="'+esc(p.id)+'">'+esc(staffName(p))+'</option>').join('')+'</select></label><button type="submit" class="button primary">'+L('إسناد الكل','Assign all')+'</button><p role="status"></p></form>':'<p>'+L('لا يوجد إداري لديه صلاحية على جميع المهام المعروضة. اعرض مجموعة أصغر من المهام.','No administrator is authorized for every displayed task. Filter to a smaller group.')+'</p>');
+  document.body.append(dialog);dialog.querySelector('[data-close]').onclick=()=>dialog.close();dialog.onclose=()=>dialog.remove();
+- const form=dialog.querySelector('form');if(form)form.onsubmit=e=>{e.preventDefault();e.stopPropagation();const finish=beginSaveControl(e.submitter);if(!finish)return;void(async()=>{try{await save('follow-up/assign-bulk',{items:entries,assigneeId:form.elements.assigneeId.value});dialog.close();}catch(error){form.querySelector('[role=status]').textContent=t(error.message);}finally{finish();}})();};
++ const form=dialog.querySelector('form');if(form)form.onsubmit=e=>{e.preventDefault();e.stopPropagation();const finish=beginSaveControl(e.submitter);if(!finish)return;void(async()=>{try{const assigneeId=form.elements.assigneeId.value,chosen=new Set(entries.map(entry=>entry.itemId));await save('follow-up/assign-bulk',{items:entries,assigneeId},{optimistic:workspace=>withItems(workspace,'followUpAssignments',records=>records.map(record=>chosen.has(record.itemId)?{...record,assigneeId,receivedAt:null,receivedBy:null}:record))});dialog.close();}catch(error){form.querySelector('[role=status]').textContent=t(error.message);}finally{finish();}})();};
+  dialog.showModal();
+ }
+ function followUpConversation(id, item, record) {
+@@ -5247,9 +5316,10 @@ document.addEventListener('click',event=>{
+   dialog.querySelector('[data-confirm]').onclick=event=>{
+    cancel.disabled=true;
+    void run(event.currentTarget,async()=>{
+-    await save('follow-up/delete',{itemId:item.id,expectedVersion:item.assignment.version});
++    await save('follow-up/delete',{itemId:item.id,expectedVersion:item.assignment.version},{confirmed:L('تم حذف التذكرة.','Ticket deleted.'),
++     optimistic:workspace=>withItems(workspace,'followUpAssignments',records=>records.filter(record=>record.itemId!==item.id))});
+     dialog.close();
+-   },L('تم حذف التذكرة.','Ticket deleted.'),error=>{dialog.querySelector('[role=status]').textContent=t(error.message);}).finally(()=>{cancel.disabled=false;});
++   },undefined,error=>{dialog.querySelector('[role=status]').textContent=t(error.message);}).finally(()=>{cancel.disabled=false;});
+   };
+   document.body.append(dialog);dialog.showModal();return;
+  }
+@@ -5270,7 +5340,7 @@ document.addEventListener('click',event=>{
+    if(workflowAction.closest('[data-ticket-detail]')){submitWorkflowAction(workflowAction);return;}
+  }
+  if(event.target.closest('[data-create-follow-up]')){openFollowUpTicket();return;}
+- const receive=event.target.closest('[data-follow-up-receive]');if(receive){void run(receive,async()=>{await save('follow-up/receive',{itemId:receive.dataset.followUpReceive,expectedVersion:Number(receive.dataset.version)});await refreshManagementAlerts();});return;}
++ const receive=event.target.closest('[data-follow-up-receive]');if(receive){void run(receive,async()=>{const itemId=receive.dataset.followUpReceive,receivedAt=new Date().toISOString();await save('follow-up/receive',{itemId,expectedVersion:Number(receive.dataset.version)},{optimistic:workspace=>withItems(workspace,'followUpAssignments',records=>records.map(record=>record.itemId===itemId?{...record,status:'in-progress',receivedAt,receivedBy:accountIdentity?.id??record.assigneeId}:record))});void refreshManagementAlerts();});return;}
+  const bulk=event.target.closest('[data-follow-up-bulk]');if(bulk){openBulkFollowUp(JSON.parse(bulk.dataset.followUpBulk));return;}
+  const assignee=event.target.closest('[data-follow-up-assignee]');if(assignee){followUpAssignee=assignee.dataset.followUpAssignee;followUpKind='all';render();return;}
+  const filter=event.target.closest('[data-follow-up-filter]');if(filter){followUpFilter=filter.dataset.followUpFilter;render();return;}
+@@ -5916,7 +5986,7 @@ async function refreshDraftPayroll() {
+     if (!response.ok) return;
+     const updated = await response.json();
+     if (state !== current || location.hash !== hash || $('#main dialog[open]')) return;
+-    state = updated;
++    acceptServerState(updated);
+     render();
+   } catch { /* Keep the current view until the workspace is reachable. */ }
+ }
+@@ -6075,7 +6145,7 @@ window.addEventListener('focus', async () => {
+     const updated = await response.json();
+     if (state !== current || route() !== page || $('#create-partner')?.open || $('#staff-dialog')?.open) return;
+     if (JSON.stringify(updated[collection]) === JSON.stringify(current[collection])) return;
+-    state = updated;
++    acceptServerState(updated);
+     render();
+   } catch { /* The displayed list is still available when refresh fails. */ }
+ });
+@@ -6107,22 +6177,31 @@ $('#main').addEventListener('click', (event) => {
+     if (key==='employment-mail') {
+       const enabled=preference.getAttribute('aria-checked')!=='true';
+       if (enabled&&!state.employmentMailSettings?.recipientIds?.length) openNotificationSettings(key);
+-      else run(preference,()=>save('employment-mail-settings',{enabled}),'Notification preference saved.');
++      else run(preference,()=>save('employment-mail-settings',{enabled},{optimistic:workspace=>withSetting(workspace,'employmentMailSettings',{enabled}),confirmed:'Notification preference saved.'}));
+       return;
+     }
+     if (key === 'payroll') {
+       if (preference.getAttribute('aria-checked') !== 'true' && !state.payrollNotificationSettings?.recipientIds?.length)
+         openNotificationSettings(key);
+-      else run(preference,()=>save('payroll-notification-settings',{enabled:preference.getAttribute('aria-checked')!=='true'}),'Notification preference saved.');
++      else {
++        const enabled=preference.getAttribute('aria-checked')!=='true';
++        run(preference,()=>save('payroll-notification-settings',{enabled},{optimistic:workspace=>withSetting(workspace,'payrollNotificationSettings',{enabled}),confirmed:'Notification preference saved.'}));
++      }
+       return;
+     }
+     if (key==='attendance-report'||key==='follow-up-mail') {
+-      run(preference,()=>save(key+'-settings',{enabled:preference.getAttribute('aria-checked')!=='true'}),'Notification preference saved.');
++      const enabled=preference.getAttribute('aria-checked')!=='true';
++      run(preference,()=>save(key+'-settings',{enabled},{optimistic:workspace=>withSetting(workspace,key==='attendance-report'?'attendanceReportSettings':'followUpMailSettings',{enabled}),confirmed:'Notification preference saved.'}));
+       return;
+     }
+-    run(preference, () => save(preference.dataset.notificationPreference === 'encouragement' ? 'encouragement-settings' : 'notification-preferences', {
+-      key: preference.dataset.notificationPreference, enabled: preference.getAttribute('aria-checked') !== 'true',
+-    }), 'Notification preference saved.');
++    const enabled = preference.getAttribute('aria-checked') !== 'true';
++    run(preference, () => save(key === 'encouragement' ? 'encouragement-settings' : 'notification-preferences', {key, enabled}, {
++      optimistic: workspace => {
++        const next = key === 'encouragement' ? withSetting(workspace, 'encouragementSettings', {enabled}) : workspace;
++        return key !== 'encouragement' || Object.hasOwn(workspace.notificationPreferences ?? {}, key) ? withSetting(next, 'notificationPreferences', {[key]: enabled}) : next;
++      },
++      confirmed: 'Notification preference saved.',
++    }));
+     return;
+   }
+   const removeLogo = event.target.closest('[data-remove-organization-logo]');
+@@ -6214,7 +6293,7 @@ $('#main').addEventListener('click', (event) => {
+     if(!state.isCompanyOwner)return;
+     const expectedName=state.company,L=(ar,en)=>language==='ar'?ar:en,dialog=document.createElement('dialog');dialog.className='catalog-dialog';
+     dialog.innerHTML='<header><h2>'+L('تعديل اسم الشركة','Edit company name')+'</h2><button type="button" class="button secondary compact" data-close aria-label="'+t('Close')+'">×</button></header><form><label>'+t('Company name')+'<input name="name" maxlength="120" required value="'+esc(expectedName)+'"></label>'+button(t('Save'))+'</form>';
+-    document.body.append(dialog);const closeDrawer=bindSideDrawer(dialog);dialog.querySelector('[data-close]').onclick=closeDrawer;dialog.onclose=()=>dialog.remove();dialog.querySelector('form').onsubmit=e=>{e.preventDefault();e.stopPropagation();run(e.submitter,async()=>{await save('organization/name',{name:new FormData(e.currentTarget).get('name'),expectedName});await closeDrawer();});};dialog.showModal();return;
++    document.body.append(dialog);const closeDrawer=bindSideDrawer(dialog);dialog.querySelector('[data-close]').onclick=closeDrawer;dialog.onclose=()=>dialog.remove();dialog.querySelector('form').onsubmit=e=>{e.preventDefault();e.stopPropagation();run(e.submitter,async()=>{const name=new FormData(e.currentTarget).get('name');await save('organization/name',{name,expectedName},{optimistic:workspace=>({...workspace,company:name,organization:{...workspace.organization,name}})});await closeDrawer();});};dialog.showModal();return;
+   }
+   const permissionButton=event.target.closest('[data-role-permissions]');
+   if(permissionButton){
+@@ -6281,10 +6360,14 @@ $('#main').addEventListener('click', (event) => {
+         const branchId = form.elements.branchId.value;
+         const expiresOn = noExpiry.checked ? '' : expiryField.value;
+         const reminderOn = expiresOn ? reminderField.value : '';
++        const name = form.elements.documentName.value.trim();
+         await save('documents/rename', {id:item.id, name:form.elements.documentName.value, expectedName:item.name,
+           ...(expiresOn !== (item.expiresOn || '') || (noExpiry.checked && !explicitlyUndated) ? {expiresOn,expectedExpiresOn:item.expiresOn || ''} : {}),
+           ...(reminderOn !== (item.reminderOn || '') ? {reminderOn,expectedReminderOn:item.reminderOn || '',expectedExpiresOn:item.expiresOn || ''} : {}),
+-          ...(branchId === (item.branchId || '') ? {} : {branchId,expectedBranchId:item.branchId || ''})});
++          ...(branchId === (item.branchId || '') ? {} : {branchId,expectedBranchId:item.branchId || ''})}, {
++          optimistic: workspace => withItems(workspace, 'documents', items => items.map(entry => entry.id !== item.id ? entry :
++            {...entry, ...(name ? {name} : {}), expiresOn, ...(reminderOn ? {reminderOn} : {reminderOn: undefined}), branchId})),
++        });
+         await closeDrawer();
+       }, 'Document saved.', error => { form.querySelector('[role="status"]').textContent = t(error.message); });
+     };
+@@ -6297,7 +6380,7 @@ $('#main').addEventListener('click', (event) => {
+     const dialog=document.createElement('dialog');dialog.className='catalog-dialog';
+     dialog.innerHTML='<header><h2>'+t('Delete')+'</h2><button type="button" class="button secondary compact" data-cancel aria-label="'+t('Close')+'">×</button></header><p>'+(language==='ar'?'هل تريد حذف هذا المستند؟ سيتوقف التنبيه الخاص به.':'Delete this document? Its expiry alert will stop.')+'</p><div class="actions"><button type="button" class="button primary" data-confirm>'+t('Delete')+'</button><button type="button" class="button secondary" data-cancel>'+t('Cancel')+'</button></div>';
+     document.body.append(dialog);dialog.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>dialog.close());dialog.onclose=()=>dialog.remove();
+-    dialog.querySelector('[data-confirm]').onclick=e=>run(e.currentTarget,async()=>{await save('documents/remove',{id:deleteDocument.dataset.deleteDocument});dialog.close();});dialog.showModal();return;
++    dialog.querySelector('[data-confirm]').onclick=e=>run(e.currentTarget,async()=>{const id=deleteDocument.dataset.deleteDocument;await save('documents/remove',{id},{optimistic:workspace=>withItems(workspace,'documents',items=>items.filter(item=>item.id!==id))});dialog.close();});dialog.showModal();return;
+   }
+   const removeRole = event.target.closest('[data-remove-role]');
+   const removeTitle = event.target.closest('[data-remove-job-title]');
+@@ -6305,8 +6388,14 @@ $('#main').addEventListener('click', (event) => {
+     const value = removeRole?.dataset.removeRole ?? removeTitle.dataset.removeJobTitle;
+     const prompt = removeRole ? 'Delete this role and clear its employee assignments?' : 'Delete this job title and clear it from assigned employees?';
+     if (window.confirm(t(prompt) + '\n' + t(value))) {
+-      if (removeRole) run(removeRole, () => save('staff/roles/remove', { role: value }), 'Role deleted.');
+-      else run(removeTitle, () => save('job-titles/remove', { name: value }), 'Job title deleted.');
++      if (removeRole) run(removeRole, () => save('staff/roles/remove', { role: value }, {confirmed: 'Role deleted.', optimistic: workspace => ({
++        ...withItems(workspace, 'staffRoles', roles => roles.filter(role => role !== value)),
++        staff: workspace.staff.map(person => person.role === value ? {...person, role: null} : person),
++      })}));
++      else run(removeTitle, () => save('job-titles/remove', { name: value }, {confirmed: 'Job title deleted.', optimistic: workspace => ({
++        ...withItems(workspace, 'jobTitles', titles => titles.filter(title => title !== value)),
++        staff: workspace.staff.map(person => person.jobTitle === value ? {...person, jobTitle: null} : person),
++      })}));
+     }
+     return;
+   }
+@@ -6385,9 +6474,13 @@ $('#main').addEventListener('click', (event) => {
+       const lastOverride = overrides.length === 1 && overrides[0].periodId === removeAssignment;
+       if (lastOverride && !window.confirm(t('Dawamkom will use the default period in the employee profile for this date.'))) return;
+       run(target, async () => {
+-        await save('work-assignments', { staffId, date, removePeriodId: removeAssignment }, { refreshView: false });
++        const manual = (state.workAssignments ?? []).some(entry => entry.staffId === staffId && entry.date === date && entry.periodId === removeAssignment);
++        await save('work-assignments', { staffId, date, removePeriodId: removeAssignment }, { refreshView: false, confirmed: 'Schedule updated.',
++          // Only a manual entry can simply disappear; other removals are recalculated by the server.
++          optimistic: manual ? workspace => withItems(workspace, 'workAssignments', entries => entries.filter(entry =>
++            !(entry.staffId === staffId && entry.date === date && entry.periodId === removeAssignment))) : null });
+         refreshScheduleCell({ staffId, date });
+-      }, 'Schedule updated.');
++      });
+     } else {
+       const scroll = $('.weekly-schedule .table-wrap');
+       const position = scroll && { top: scroll.scrollTop, left: scroll.scrollLeft };
+@@ -6501,10 +6594,10 @@ $('#main').addEventListener('click', (event) => {
+     const person = state.staff.find(item => item.id === target.dataset.removeStaff);
+     if (person && window.confirm(t('Delete this employee and revoke access?') + '\n' + staffName(person))) {
+       run(target, async () => {
+-        await save('staff/remove', { staffId: person.id });
+-        render();
++        await save('staff/remove', { staffId: person.id }, {confirmed: 'Employee deleted.',
++          optimistic: workspace => withItems(workspace, 'staff', staff => staff.map(item => item.id === person.id ? {...item, status: 'Removed'} : item))});
+         $('#add-staff')?.focus();
+-      }, 'Employee deleted.');
++      });
+     }
+   }
+   if (target.dataset.editStaff) {
+@@ -6581,9 +6674,10 @@ $('#main').addEventListener('click', (event) => {
+     const period = state.workPeriods.find(item => item.id === target.dataset.deletePeriod);
+     if (!period || !window.confirm(t('Delete this period and remove it from employee schedules?') + '\n' + period.name)) return;
+     run(target, async () => {
+-      await save('work-periods/remove', { id: period.id });
++      await save('work-periods/remove', { id: period.id }, {confirmed: 'Period deleted.',
++        optimistic: workspace => withItems(workspace, 'workPeriods', periods => periods.filter(item => item.id !== period.id))});
+       $('#add-period')?.focus();
+-    }, 'Period deleted.');
++    });
+   }
+   if (target.dataset.duplicatePeriod) {
+     run(target, async () => {
+@@ -6599,25 +6693,34 @@ $('#main').addEventListener('click', (event) => {
+     const site = additionalId ? branch?.additionalLocations?.find(location => location.id === additionalId) : branch;
+     if (!site || !window.confirm(L('حذف موقع التحضير؟','Delete this attendance location?') + '\n' + site.name)) return;
+     run(target, async () => {
+-      await save('locations/remove-geofence', {id,additionalId});
++      await save('locations/remove-geofence', {id,additionalId}, {confirmed: 'Location removed.', optimistic: workspace =>
++        withItems(workspace, 'locations', sites => sites.map(branch => {
++          if (branch.id !== id) return branch;
++          if (additionalId) return {...branch, additionalLocations: (branch.additionalLocations ?? []).filter(item => item.id !== additionalId)};
++          const {latitude, longitude, radius, attendanceStaffOverrides, ...rest} = branch;
++          return rest;
++        }))});
+       $('[data-edit-location="' + CSS.escape(id) + '"]')?.focus();
+-    }, 'Location removed.');
++    });
+     return;
+   }
+   if (target.dataset.removeLocation) {
+     const branch = state.locations.find(site => site.id === target.dataset.removeLocation);
+     if (!branch || !window.confirm(t('Delete this branch and clear its attendance location and employee assignments?') + '\n' + branch.name)) return;
+     run(target, async () => {
+-      await save('locations/remove', { id: branch.id });
+       editingBranch = undefined;
+-      render();
++      await save('locations/remove', { id: branch.id }, {confirmed: 'Location removed.', optimistic: workspace => ({
++        ...withItems(workspace, 'locations', sites => sites.filter(site => site.id !== branch.id)),
++        staff: workspace.staff.map(person => person.branchId === branch.id ? {...person, branchId: null} : person),
++      })});
+       $('#add-branch')?.focus();
+-    }, 'Location removed.');
++    });
+   }
+   if (target.id === 'punch-from-anywhere') run(target, async () => {
+-    await save('locations/anywhere', { enabled: !state.punchFromAnywhere });
++    const enabled = !state.punchFromAnywhere;
++    await save('locations/anywhere', { enabled }, {optimistic: workspace => ({...workspace, punchFromAnywhere: enabled}), confirmed: 'Settings saved.'});
+     $('#punch-from-anywhere')?.focus();
+-  }, 'Settings saved.');
++  });
+   if (target.id === 'punch') run(target, async () => save('punch', {
+     ...(state.punchFromAnywhere ? {} : await locate()), kind: target.dataset.kind,
+   }), 'Punch recorded.');
+@@ -6769,7 +6872,9 @@ $('#main').addEventListener('change', (event) => {
+   }
+   if (event.target.matches('[data-period-branch]')) {
+     const input=event.target, enabled=input.checked;
+-    run(input,async()=>{try {await save('work-periods/branch',{id:input.dataset.periodBranch,branchId:input.dataset.branch,enabled});render();}catch(error){input.checked=!enabled;throw error;}},'Settings saved.');
++    const id=input.dataset.periodBranch,branchId=input.dataset.branch;
++    run(input,async()=>{try {await save('work-periods/branch',{id,branchId,enabled},{confirmed:'Settings saved.',optimistic:workspace=>withItems(workspace,'workPeriods',periods=>periods.map(period=>period.id!==id?period:
++      {...period,disabledBranchIds:enabled?(period.disabledBranchIds??[]).filter(item=>item!==branchId):[...new Set([...(period.disabledBranchIds??[]),branchId])]}))});}catch(error){input.checked=!enabled;throw error;}});
+     return;
+   }
+   if (event.target.matches('#staff-form [name="branchId"]')) {
+@@ -6933,7 +7038,7 @@ $('#main').addEventListener('submit', async (event) => {
+         let result;try{result=await response.json();}catch{throw Error(language==='ar'?'لم يصل تأكيد الحفظ من الخادم. راجع القائمة قبل إعادة الرفع.':'No save confirmation was received. Check the list before uploading again.');}if(!response.ok)throw Error(response.status===403?(language==='ar'?'لا يملك الحساب صلاحية رفع مستندات الشركة.':'This account cannot upload company documents.'):result.error||('HTTP '+response.status));latest=result;
+       },message=>{status.textContent=message;},language,undefined,
+       (file,local)=>reviewDocument(file,local,useAi,status));}finally{delete form.dataset.busy;}
+-      if(latest){state=latest;render();}
++      if(latest){acceptServerState(latest);render();}
+       const failed=results.filter(item=>item.error);
+       status.textContent=results.map(item=>item.name+' — '+(item.error?(language==='ar'?'تعذر الرفع: ':'Upload failed: ')+item.error:
+         item.skipped?(language==='ar'?'تم التخطي':'Skipped'):(language==='ar'?'تم الرفع':'Uploaded'))).join('\n');
+@@ -6946,7 +7051,9 @@ $('#main').addEventListener('submit', async (event) => {
+     const document = state.documents.find(item => item.id === form.dataset.documentId);
+     if (!document) return;
+     run(event.submitter, () => save('documents/expiry', { id: document.id, expiresOn: values.expiresOn,
+-      expectedExpiresOn:'', expectedSuggestedExpiresOn:document.suggestedExpiresOn }), 'Expiry date saved.');
++      expectedExpiresOn:'', expectedSuggestedExpiresOn:document.suggestedExpiresOn }, {confirmed: 'Expiry date saved.',
++      optimistic: workspace => withItems(workspace, 'documents', items => items.map(item => item.id === document.id ?
++        {...item, expiresOn: values.expiresOn, expiryConfirmedAt: new Date().toISOString()} : item))}));
+     return;
+   }
+   if (form.id === 'schedule-assignment-form') {
+@@ -6974,7 +7081,7 @@ $('#main').addEventListener('submit', async (event) => {
+         const current = check?.ok ? await check.json().catch(() => null) : null;
+         const entries = current?.workAssignments?.filter(entry => entry.staffId === cell.staffId && entry.date === cell.date);
+         if (entries?.length !== 1 || entries[0].periodId !== null || entries[0].restDay === false) throw error;
+-        state = current;
++        acceptServerState(current);
+       }
+       if (selectedScheduleCell === cell) {
+         const dialog = form.closest('dialog');
+@@ -7003,7 +7110,7 @@ $('#main').addEventListener('submit', async (event) => {
+     }
+     return;
+   }
+-  if (form.id === 'time-format-form') run(event.submitter, () => save('time-format', values), 'Settings saved.');
++  if (form.id === 'time-format-form') run(event.submitter, () => save('time-format', values, {confirmed: 'Settings saved.', optimistic: workspace => ({...workspace, timeFormat: values.format})}));
+   if (form.id === 'organization-form') {
+     run(event.submitter, async () => {
+       const file = values.logo;
+@@ -7043,7 +7150,12 @@ $('#main').addEventListener('submit', async (event) => {
+       $('[data-create-catalog="' + kind + '"]')?.focus();
+     }, role ? 'Role created.' : 'Job title added.');
+   }
+-  if(form.id==='role-form')run(event.submitter,async()=>{await save('job-titles/assign',{jobTitle:selectedJobTitle,staffIds:fields.getAll('member')});closeRoleDialog();},'Job title assignments saved.');
++  if(form.id==='role-form')run(event.submitter,async()=>{
++    const jobTitle=selectedJobTitle,chosen=new Set(fields.getAll('member'));
++    await save('job-titles/assign',{jobTitle,staffIds:[...chosen]},{confirmed:'Job title assignments saved.',optimistic:workspace=>withItems(workspace,'staff',staff=>staff.map(person=>
++      person.status==='Removed'?person:chosen.has(person.id)?{...person,jobTitle}:person.jobTitle===jobTitle?{...person,jobTitle:null}:person))});
++    closeRoleDialog();
++  });
+   if (form.id === 'period-form') {
+     const periodId = editingPeriod?.id;
+     const window = (key) => Object.fromEntries(['before', 'grace', 'after'].map(field => [field, Number(values[key + '-' + field])]));
+@@ -7132,7 +7244,7 @@ $('#main').addEventListener('submit', async (event) => {
+         const response=await fetch(companyPrefix+'/api/state',{cache:'no-store',signal:AbortSignal.timeout(8000)}).catch(()=>null);
+         const latest=response?.ok?await response.json().catch(()=>null):null;
+         if(!latest?.staff?.some(person=>person.id===staffId))throw error;
+-        state=latest;
++        acceptServerState(latest);
+       }
+     } else if (editingStaff) {
+       const staffId = editingStaff.id;
+@@ -7241,7 +7353,7 @@ async function loadWorkspaceData(view) {
+   }
+   const current=state, hash=location.hash;
+   const loaded=await workspaceReads.get(view);
+-  if(current===state && hash===location.hash)state=loaded;
++  if(current===state && hash===location.hash)acceptServerState(loaded);
+   return loaded;
+ }
+ let workspaceStartupLoad;
+@@ -7290,7 +7402,7 @@ async function refreshVisibleAttendance(){
+   } catch { /* Recalculate from the last available punches if the network drops. */ }
+   finally { refreshingAttendanceTable=false; }
+   if(state!==snapshot||!panel.isConnected||document.hidden||document.querySelector('dialog[open]'))return;
+-  if(updated)state=updated;
++  if(updated)acceptServerState(updated);
+   if(!attendanceDate&&snapshot.today!==state.today){render();return;}
+   const scroll=panel.querySelector('.table-wrap')?.scrollTop??0;
+   panel.innerHTML=attendanceTable(attendanceDate||state.today);
+diff --git a/public/background-save.js b/public/background-save.js
+index 9b6ed0e..658caa6 100644
+--- a/public/background-save.js
++++ b/public/background-save.js
+@@ -4,15 +4,23 @@ const warn = event => {
+   event.returnValue = '';
+ };
+ 
+-export async function saveInBackground(url, options) {
++// Warn before leaving the page while any save is still on its way.
++export function holdUnload() {
+   const operation = Symbol();
+   if (!active.size) window.addEventListener('beforeunload', warn);
+   active.add(operation);
++  return () => {
++    active.delete(operation);
++    if (!active.size) window.removeEventListener('beforeunload', warn);
++  };
++}
++
++export async function saveInBackground(url, options) {
++  const release = holdUnload();
+   try {
+     return await fetch(url, options);
+   } finally {
+-    active.delete(operation);
+-    if (!active.size) window.removeEventListener('beforeunload', warn);
++    release();
+   }
+ }
+ 
+diff --git a/public/employee.js b/public/employee.js
+index f98f9be..884468f 100644
+--- a/public/employee.js
++++ b/public/employee.js
+@@ -1,5 +1,6 @@
+ import { attendancePermissionSubtype, requestChoiceTypes, requestDisplayType } from './request-settings.js';
+ import {beginSaveControl, saveInBackground} from './background-save.js';
++import {sendWithRetry, optimisticAction} from './optimistic-save.js';
+ import {correctionApprovals} from './correction-approval.js';
+ import {employeeText} from './employee-chinese.js';
+ import {escapeHtml as esc,attendanceStaffName,requestCounts,filterRequests,availableLeave,cardIcons,requestIcon,iconBox,requestCardMarkup,recordedDuration,employeeActionDialog,enableCommentDismiss} from './employee-experience.js';
+@@ -1427,7 +1428,16 @@ function teamApprovalActions(request,dialog) {
+ 
+ function receiveTaskButton(task,onReceived){
+  const button=document.createElement('button');button.type='button';button.className='button secondary compact';button.textContent=L('استلام', 'Receive');
+- button.onclick=async()=>{button.disabled=true;try{const result=await api('follow-up/receive',{itemId:task.id,expectedVersion:task.version});if(!result.ok)throw Error(result.error);await show();onReceived?.();}catch(error){button.disabled=false;let feedback=button.parentElement.querySelector('[role=status]');if(!feedback){feedback=document.createElement('p');feedback.setAttribute('role','status');button.after(feedback);}feedback.textContent=error.message;}};
++ // The task shows as received at once; the save follows in the background.
++ button.onclick=()=>optimisticAction({
++  apply:()=>{
++   const badge=document.createElement('span');badge.className='badge green';badge.textContent=L('قيد التنفيذ','In progress');
++   button.replaceWith(badge);
++   return ()=>{if(badge.isConnected)badge.replaceWith(button);};
++  },
++  send:async()=>{const result=await api('follow-up/receive',{itemId:task.id,expectedVersion:task.version});if(!result.ok)throw Object.assign(Error(result.error),{retryable:result.httpStatus>=500});return result;},
++  onSaved:()=>{void show();onReceived?.();},
++ }).catch(()=>{});
+  return button;
+ }
+ function manageTaskButton(task){
+@@ -2604,13 +2614,16 @@ const documentNotices=documentAlertPresenter(()=>employeeLanguage);
+ let punchInFlight = false;
+ 
+ async function api(action, body, timeoutOrSignal) {
+-  const signal = typeof timeoutOrSignal === 'number' ? AbortSignal.timeout(timeoutOrSignal) : timeoutOrSignal;
+   const write = body && !['login', 'logout', 'activate', 'punch', 'punch-area', 'punch-attempts', 'native-push-token', 'notification-language'].includes(action);
+-  const response = await (write ? saveInBackground : fetch)(location.pathname.replace(/\/employee\/?$/, '') + '/api/employee/' + action, body ? {
++  // Quietly retried writes get a fresh time limit for every attempt.
++  const perAttempt = write && typeof timeoutOrSignal === 'number' ? timeoutOrSignal : undefined;
++  const signal = perAttempt ? undefined : typeof timeoutOrSignal === 'number' ? AbortSignal.timeout(timeoutOrSignal) : timeoutOrSignal;
++  const response = await (write ? sendWithRetry : fetch)(location.pathname.replace(/\/employee\/?$/, '') + '/api/employee/' + action, body ? {
+     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+     ...(action === 'punch' && body.punchId ? {keepalive:true} : {}),
+     ...(signal ? {signal} : {}),
+-  } : { cache: 'no-store', headers:{'X-Dawamkom-Request-Sites':'1', ...(window.dawamkomOfflineAttendance ? {'X-Dawamkom-Offline-Attendance':'1'} : {})}, signal: AbortSignal.timeout(15000) });
++  } : { cache: 'no-store', headers:{'X-Dawamkom-Request-Sites':'1', ...(window.dawamkomOfflineAttendance ? {'X-Dawamkom-Offline-Attendance':'1'} : {})}, signal: AbortSignal.timeout(15000) },
++  ...(write ? [{timeout: perAttempt}] : []));
+   if (action === 'session' && !response.ok) {
+     if (response.status !== 401) throw new Error('Session temporarily unavailable');
+     const data = await response.json().catch(() => null);
+diff --git a/public/optimistic-save.js b/public/optimistic-save.js
+new file mode 100644
+index 0000000..b8734ac
+--- /dev/null
++++ b/public/optimistic-save.js
+@@ -0,0 +1,129 @@
++// Shared "show it now, save it quietly" helpers.
++// A change is drawn on screen first, then sent to the server. Network drops and
++// temporary server errors are retried a few times without telling the user.
++// Only when every retry fails does a small notice with a retry button appear.
++import {holdUnload} from './background-save.js';
++
++export const quietRetryDelays = [1000, 2500, 5000];
++const retryStatuses = new Set([408, 425, 429, 500, 502, 503, 504]);
++const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
++
++export function newSaveId() {
++  try { return crypto.randomUUID(); } catch { return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12); }
++}
++
++async function waitBeforeRetry(ms) {
++  await wait(ms);
++  if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
++  // Offline: wait for the connection to return, but never longer than 20 seconds.
++  await new Promise(resolve => {
++    const done = () => { clearTimeout(timer); window.removeEventListener('online', done); resolve(); };
++    const timer = setTimeout(done, 20000);
++    window.addEventListener('online', done);
++  });
++}
++
++// The same save id travels with every attempt, so the server can answer a
++// repeated attempt with the reply it already gave instead of saving twice.
++export async function sendWithRetry(url, options = {}, {timeout, delays = quietRetryDelays, saveId = newSaveId()} = {}) {
++  const release = holdUnload();
++  const stopIndicator = showSlowSaveIndicator();
++  const headers = {...(options.headers || {}), 'X-Dawamkom-Save-Id': saveId};
++  let lastFailure;
++  try {
++    for (let attempt = 0; attempt <= delays.length; attempt++) {
++      if (attempt) await waitBeforeRetry(delays[attempt - 1]);
++      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
++      const signals = [options.signal, timeout ? AbortSignal.timeout(timeout) : null].filter(Boolean);
++      try {
++        const response = await fetch(url, {...options, headers, ...(signals.length ? {signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0]} : {})});
++        if (!retryStatuses.has(response.status)) return response;
++        lastFailure = response;
++      } catch (error) {
++        if (options.signal?.aborted) throw error;
++        lastFailure = error;
++      }
++    }
++  } finally {
++    release();
++    stopIndicator();
++  }
++  if (lastFailure instanceof Response) return lastFailure;
++  throw Object.assign(new Error(arabic() ? 'لم يُحفظ التغيير. تعذّر الاتصال بالخادم.' : 'The change was not saved. Could not reach the server.'), {retryable: true, cause: lastFailure});
++}
++
++// A quiet "Saving…" pill appears only when a save takes longer than usual
++// (for example while it is being retried), so normal saves stay invisible.
++let slowSaves = 0, indicatorTimer, indicator;
++function showSlowSaveIndicator() {
++  if (typeof document === 'undefined') return () => {};
++  slowSaves++;
++  if (slowSaves === 1) indicatorTimer = setTimeout(() => {
++    indicator ??= Object.assign(document.createElement('div'), {className: 'background-save', role: 'status'});
++    indicator.dataset.state = 'saving';
++    indicator.innerHTML = '<span class="background-save-spinner" aria-hidden="true">' +
++      Array.from({length: 8}, (_, spoke) => '<i style="--spoke:' + spoke + '"></i>').join('') + '</span><span></span>';
++    indicator.lastChild.textContent = arabic() ? 'جارٍ الحفظ…' : 'Saving…';
++    indicator.hidden = false;
++    if (!indicator.isConnected) document.body.append(indicator);
++  }, 1500);
++  let stopped = false;
++  return () => {
++    if (stopped) return;
++    stopped = true;
++    if (--slowSaves) return;
++    clearTimeout(indicatorTimer);
++    if (indicator) indicator.hidden = true;
++  };
++}
++
++export const isRetryable = error => Boolean(error?.retryable);
++const arabic = () => typeof document === 'undefined' || (document.documentElement.lang || 'ar').startsWith('ar');
++
++// Small notice in the corner. "Try again" only appears when retrying can help.
++export function showSaveFailure(message, retry) {
++  let host = document.getElementById('drawer-save-failures');
++  if (!host) {
++    host = document.createElement('div');
++    host.id = 'drawer-save-failures';
++    document.body.append(host);
++  }
++  const notice = document.createElement('aside');
++  notice.className = 'drawer-save-failure save-retry-notice';
++  const text = document.createElement('span');
++  text.setAttribute('role', 'alert');
++  text.textContent = message || (arabic() ? 'لم يُحفظ التغيير.' : 'The change was not saved.');
++  notice.append(text);
++  if (retry) {
++    const again = document.createElement('button');
++    again.type = 'button';
++    again.className = 'button secondary compact';
++    again.textContent = arabic() ? 'إعادة المحاولة' : 'Try again';
++    again.onclick = () => { notice.remove(); retry(); };
++    notice.append(again);
++  }
++  const close = document.createElement('button');
++  close.type = 'button';
++  close.className = 'save-retry-dismiss';
++  close.setAttribute('aria-label', arabic() ? 'إغلاق' : 'Dismiss');
++  close.textContent = '×';
++  close.onclick = () => notice.remove();
++  notice.append(close);
++  host.append(notice);
++  return notice;
++}
++
++// Generic optimistic action for pages that do not keep one shared state object.
++// apply() changes the screen and returns an undo function; send() saves.
++export function optimisticAction({apply, send, onSaved, failureMessage}) {
++  let undo;
++  try { undo = apply(); } catch { undo = null; }
++  const attempt = () => Promise.resolve().then(send).then(result => { onSaved?.(result); return result; }, error => {
++    try { undo?.(); } catch { /* The page may have changed since. */ }
++    showSaveFailure(failureMessage?.(error) ?? error?.message, isRetryable(error) ? () => optimisticAction({apply, send, onSaved, failureMessage}) : null);
++    throw error;
++  });
++  const job = attempt();
++  job.catch(() => {});
++  return job;
++}
+diff --git a/public/recruitment.js b/public/recruitment.js
+index 8d0e93c..7f2b27a 100644
+--- a/public/recruitment.js
++++ b/public/recruitment.js
+@@ -1,5 +1,6 @@
+ import { applicationComparison, applicationFormCards, applicationResponses, openApplicationEditor } from './recruitment-application-builder.js';
+ import {beginSaveControl, saveInBackground} from './background-save.js';
++import {sendWithRetry, showSaveFailure} from './optimistic-save.js';
+ import {contactChannelIcon as stageChannelIcon} from './ux.js';
+ import {xlsxRows, delimitedRows} from './employee-import.js';
+ import { dateText, notificationDateText } from './date-format.js';
+@@ -234,13 +235,14 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+     return response.json();
+   };
+   const api = async (body, candidate = contactId || body?.candidateId || '') => {
+-    const response = await (body ? saveInBackground : fetch)(scopedEndpoint(candidate), body ? {
+-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
+-      ...(body.operation==='import'?{signal:AbortSignal.timeout(30000)}:{}),
+-      ...(['move-candidates','reset-evaluations','save-stage-appointment','record-visit-attendance'].includes(body.operation)?{signal:AbortSignal.timeout(15000)}:{}),
+-      ...(['bulk-contacts','finalize-nomination','confirm-rejection-notice','resolve-contact-duplicate'].includes(body.operation)?{signal:AbortSignal.timeout(30000)}:{}),
+-      ...(body.stageStars!==undefined||body.stageCriterionStars!==undefined||body.evaluationStageId!==undefined?{signal:AbortSignal.timeout(15000)}:{}),
+-    } : {cache:'no-store',signal:AbortSignal.timeout(8000)});
++    // Writes are retried quietly; each attempt gets its own time limit.
++    const timeout = !body ? 8000 : body.operation==='import' ||
++      ['bulk-contacts','finalize-nomination','confirm-rejection-notice','resolve-contact-duplicate'].includes(body.operation) ? 30000 :
++      ['move-candidates','reset-evaluations','save-stage-appointment','record-visit-attendance'].includes(body.operation) ||
++      body.stageStars!==undefined||body.stageCriterionStars!==undefined||body.evaluationStageId!==undefined ? 15000 : undefined;
++    const response = body
++      ? await sendWithRetry(scopedEndpoint(candidate), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}, {timeout})
++      : await fetch(scopedEndpoint(candidate), {cache:'no-store',signal:AbortSignal.timeout(timeout)});
+     const result = await response.json();
+     if (!response.ok) throw Object.assign(new Error(result.error || 'تعذر حفظ التغيير.'),{status:response.status});
+     if(Number.isFinite(result.serverNow))serverClockOffset=result.serverNow-Date.now();
+@@ -409,12 +411,52 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+   };
+   let routinePending=false;
+   let writes=0;
++  // Changes shown before the server confirmed them. Writes go out one after
++  // another, each with the latest confirmed version.
++  const waitingChanges=[];
++  let confirmedData=null, writeChain=Promise.resolve();
++  const withWaiting=base=>waitingChanges.reduce((current,change)=>{try{return change.patch(current)??current;}catch{return current;}},base);
++  const acceptData=result=>{
++    if(!waitingChanges.length){confirmedData=null;data=result;return;}
++    confirmedData=result;data=withWaiting(result);
++  };
+   const update = async values => {
+     if (routinePending || movePending || bulkPending) throw Error('انتظر تأكيد التعديل السابق ثم حاول مجددًا.');
+     writes++;
+-    try { data = await api({version:data.version,...values}); }
++    try {
++      const job=writeChain.then(()=>api({...values,version:(confirmedData??data).version}));
++      writeChain=job.catch(()=>{});
++      acceptData(await job);
++    }
+     finally { writes--; }
+   };
++  // Show the change now, save it in the background with quiet retries, and go
++  // back to the confirmed data with a small retry notice only if that fails.
++  const updateNow = (values,patch,{saved}={}) => {
++    if (routinePending || movePending || bulkPending) return update(values);
++    let next;
++    try { next=patch(data); } catch { next=undefined; }
++    if (!next) return update(values);
++    const change={patch};
++    if(!waitingChanges.length)confirmedData=data;
++    waitingChanges.push(change);
++    data=next;
++    writes++;
++    if(host.isConnected)draw();
++    const job=writeChain.then(()=>api({...values,version:(confirmedData??data).version}));
++    writeChain=job.catch(()=>{});
++    job.then(result=>{
++      waitingChanges.splice(waitingChanges.indexOf(change),1);
++      acceptData(result);
++      saved?.();
++    },error=>{
++      waitingChanges.splice(waitingChanges.indexOf(change),1);
++      acceptData(confirmedData??data);
++      const retryable=!error.status||error.status>=500||error.status===429;
++      showSaveFailure(error.message||'تعذر حفظ التغيير.',retryable?()=>{void updateNow(values,patch,{saved});}:null);
++    }).finally(()=>{writes--;if(host.isConnected)draw();});
++    return Promise.resolve();
++  };
+   async function saveRoutine(values,dialog,close) {
+     if (routinePending || writes || movePending || bulkPending) throw Error('انتظر تأكيد التعديل السابق ثم حاول مجددًا.');
+     const previous=data;
+@@ -3071,10 +3113,12 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+     const to = stages.findIndex(stage => stage.id === target.dataset.boardStage);
+     if (from < 0 || to < 0 || from === to) return;
+     stages.splice(to, 0, stages.splice(from, 1)[0]);
+-    reordering = true;
+-    try { await update({operation:'stages',campaignId:current.id,stages}); draw(); }
++    const order = new Map(stages.map((stage,index) => [stage.id,index]));
++    try {
++      await updateNow({operation:'stages',campaignId:current.id,stages},snapshot=>({...snapshot,campaigns:snapshot.campaigns.map(item=>item.id!==current.id?item:
++        {...item,stages:[...item.stages].sort((first,second)=>(order.get(first.id)??0)-(order.get(second.id)??0))})}));
++    }
+     catch (error) { host.querySelector('[data-recruit-error]').textContent=error.message; }
+-    finally { reordering = false; }
+   };
+   async function useCandidateList(kind,entries,title) {
+     if(kind==='download'){
+@@ -3217,16 +3261,12 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+       const candidateIds=picked.map(({member})=>member.candidateId);
+       drawer('إزالة المرشحين من الترشيح',form('<p>سيُزال '+numbers.format(picked.length)+
+         ' من المرشحين من هذا الترشيح. تبقى جهات الاتصال وتقييماتها محفوظة.</p>'),async()=>{
+-        try {
+-          await update({operation:'remove-candidates',campaignId:current.id,candidateIds});
+-        } catch(error) {
+-          const latest=await api().catch(()=>null);
+-          if(latest)data=latest;
+-          const removed=latest?.campaigns.find(item=>item.id===current.id)?.removedMembers??[];
+-          const active=latest?.campaigns.find(item=>item.id===current.id)?.members??[];
+-          if(!candidateIds.every(id=>removed.some(item=>item.candidateId===id)&&!active.some(item=>item.candidateId===id)))throw error;
+-        }
+-        clearMoveSelection();moveFeedback={campaignId:current.id,text:'تمت إزالة المرشحين من الترشيح.'};
++        const removing=new Set(candidateIds);
++        clearMoveSelection();
++        await updateNow({operation:'remove-candidates',campaignId:current.id,candidateIds},snapshot=>({...snapshot,campaigns:snapshot.campaigns.map(item=>item.id!==current.id?item:
++          {...item,members:item.members.filter(member=>!removing.has(member.candidateId)),
++            ...(item.memberCount!==undefined?{memberCount:Math.max(0,item.memberCount-removing.size)}:{})})}),
++          {saved:()=>{moveFeedback={campaignId:current.id,text:'تمت إزالة المرشحين من الترشيح.'};}});
+       }).querySelector('button[type=submit]').textContent='تأكيد الإزالة';
+     }
+     else if(action==='stage-bulk'){
+@@ -3439,7 +3479,8 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+       if(!item)return;
+       drawer('حذف معيار من المكتبة','<form><p>حذف «'+esc(item.label)+'»؟ يبقى المعيار في الترشيحات التي تستخدمه وتبقى درجاته محفوظة.</p>'+
+         '<p role="alert"></p>'+submit('حذف من المكتبة')+'</form>',
+-        async()=>update({operation:'delete-criterion',criterionId:id}));
++        async()=>updateNow({operation:'delete-criterion',criterionId:id},snapshot=>({...snapshot,
++          criteriaLibrary:snapshot.criteriaLibrary.map(criterion=>criterion.id===id?{...criterion,archived:true}:criterion)})));
+     }
+     else if(action==='copy-application-link') {
+       const item=data.campaigns.find(entry=>entry.id===(id||campaignId));
+@@ -3488,9 +3529,8 @@ export async function mountRecruitment({companyPrefix, bindSideDrawer, openStaff
+       if(!data.access.edit || !item)return;
+       const detail=(item.memberCount??item.members.length)?' سيُحذف سجل المراحل والتقييمات لهذا الترشيح، وتبقى جهات الاتصال محفوظة.':'';
+       if(!window.confirm('حذف ترشيح «'+item.title+'»؟'+detail))return;
+-      control.disabled=true;
+-      try { await update({operation:'delete-campaign',campaignId:id}); draw(); }
+-      catch(error){host.querySelector('[data-recruit-error]').textContent=error.message;control.disabled=false;}
++      try { await updateNow({operation:'delete-campaign',campaignId:id},snapshot=>({...snapshot,campaigns:snapshot.campaigns.filter(entry=>entry.id!==id)})); }
++      catch(error){host.querySelector('[data-recruit-error]').textContent=error.message;}
+     } else if (action==='retry-campaign') {
+       campaignLoad=null;draw();
+     } else if (action==='open' || action==='back') {
+diff --git a/public/style.css b/public/style.css
+index d86d209..e7651bb 100644
+--- a/public/style.css
++++ b/public/style.css
+@@ -3551,6 +3551,18 @@ button[data-save-pending]::after {
+   gap: 8px;
+   max-width: min(28rem, calc(100vw - 32px));
+ }
++.save-retry-notice { padding-block: 8px; font-size: .9rem; }
++.save-retry-dismiss {
++  margin-inline-start: auto;
++  min-inline-size: 32px;
++  min-block-size: 32px;
++  border: 0;
++  background: transparent;
++  color: inherit;
++  font-size: 1.1rem;
++  cursor: pointer;
++}
++.workspace-task-row[data-completed] { opacity: .6; }
+ .drawer-save-failure {
+   display: flex;
+   flex-wrap: wrap;
+diff --git a/public/team-boards.js b/public/team-boards.js
+index a60d8f1..eaba6de 100644
+--- a/public/team-boards.js
++++ b/public/team-boards.js
+@@ -1,4 +1,5 @@
+ import {boardStickers,boardTemplates,boardPaperColors,validBoardColor,boardGrid as grid,libraryLayout,instantiateTemplate,withSectionContents} from './board-library.js';
++import {sendWithRetry} from './optimistic-save.js';
+ import {boardConnectors} from '/board-connectors.js';
+ import {shapeGroups,shapes,connectorKinds,shapeIcon} from './board-shapes.js';
+ import {copyBoardItems,readBoardItems} from './board-clipboard.js';
+@@ -37,8 +38,10 @@ function request(values){
+ async function sendRequest(values){
+   const body=values&&JSON.stringify(values);
+   const keepalive=['save','flow-task','create'].includes(values?.operation) && new Blob([body]).size<=60*1024;
+-  const response=await fetch(endpoint,values?{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive}
+-    :{cache:'no-store',signal:AbortSignal.timeout(12000)});
++  // Saves are retried quietly with the same save id, so a repeat is never applied twice.
++  const response=values
++    ? await sendWithRetry(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive})
++    : await fetch(endpoint,{cache:'no-store',signal:AbortSignal.timeout(12000)});
+   const result=await response.json();
+   if(!response.ok)throw Object.assign(Error(result.error||'تعذّر الاتصال. حاول مجددًا.'),{httpStatus:response.status});
+   return result;
+diff --git a/public/wallet-accounts.js b/public/wallet-accounts.js
+index b74300b..465d288 100644
+--- a/public/wallet-accounts.js
++++ b/public/wallet-accounts.js
+@@ -1,6 +1,7 @@
+ import {icon} from './ux.js';
+ import {bindCopyIndicator,confirmClipboardCopy,writeClipboardText} from './document-wallet.js';
+ import {beginSaveControl} from './background-save.js';
++import {sendWithRetry} from './optimistic-save.js';
+ 
+ export function mountAccountWallet({companyPrefix,L,esc,bindSideDrawer,defaultAccounts}) {
+   const panel=document.querySelector('[data-wallet-accounts]');
+@@ -28,9 +29,9 @@ export function mountAccountWallet({companyPrefix,L,esc,bindSideDrawer,defaultAc
+   let generation=0;
+ 
+   async function request(params='',body) {
+-    const response=await fetch(endpoint+params,body?{
+-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)
+-    }:{cache:'no-store',signal:AbortSignal.timeout(10000)});
++    const response=body
++      ? await sendWithRetry(endpoint+params,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},{timeout:15000})
++      : await fetch(endpoint+params,{cache:'no-store',signal:AbortSignal.timeout(10000)});
+     const data=await response.json().catch(()=>null);
+     if(!response.ok||!data)throw Error(data?.error||L('تعذّر الوصول إلى الحسابات. حاول مرة أخرى.','Accounts are unavailable. Try again.'));
+     return data;
+diff --git a/public/workspaces.js b/public/workspaces.js
+index ea3f500..f26de47 100644
+--- a/public/workspaces.js
++++ b/public/workspaces.js
+@@ -1,4 +1,5 @@
+ import {attachTicketMentions} from './ticket-mentions.js';
++import {sendWithRetry, optimisticAction} from './optimistic-save.js';
+ import {readFiles} from './employee-follow-up.js';
+ import {runTicketWorkflowAction,ticketStageLabel,ticketTime,ticketWorkflowButtons} from './ticket-workflow-view.js';
+ 
+@@ -189,11 +190,15 @@ function mountTasks() {
+     const searchParams = new URLSearchParams({ space: 'tasks', view, page: String(page), q: query });
+     if (employee) searchParams.set('audience', 'employee');
+     for(const [key,value] of Object.entries(extra))searchParams.set(key,String(value));
+-    const response = await fetch(prefix + '/api/team-boards?' + searchParams, {
+-      cache: 'no-store',
+-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(15000),
+-      ...(payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
+-    });
++    // Saves are retried quietly; reads keep their single short attempt.
++    const response = payload
++      ? await sendWithRetry(prefix + '/api/team-boards?' + searchParams, {
++        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), ...(signal ? {signal} : {}),
++      }, {timeout: 15000})
++      : await fetch(prefix + '/api/team-boards?' + searchParams, {
++        cache: 'no-store',
++        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(15000),
++      });
+     const data = await response.json();
+     if (!response.ok) throw Object.assign(Error(data.error),{status:response.status});
+     return data;
+@@ -264,21 +269,32 @@ function mountTasks() {
+       if (task.stage) meta.append(make('span', '', task.stage));
+       row.append(make('span', 'workspace-task-project-marker'));
+     } else {
+-      const complete = button(task.completedAt ? '↶' : '✓', async () => {
++      // The tick changes at once; the save follows quietly in the background.
++      const complete = button(task.completedAt ? '↶' : '✓', () => {
+         if (pending.has(task.id)) return;
+         pending.add(task.id);
+-        complete.disabled = true;
+-        try {
+-          await request({ operation: 'set-personal-completed', id: task.id, completed: !task.completedAt });
+-          pending.delete(task.id);
+-          status.textContent = task.completedAt ? label('أُعيد فتح المهمة.', 'Task reopened.') : label('أُنجزت المهمة.', 'Task completed.');
+-          await load();
+-        } catch (failure) {
+-          status.textContent = failure.message || label('تعذّر تحديث المهمة. حاول مرة أخرى.', 'Could not update the task. Try again.');
+-        } finally {
+-          pending.delete(task.id);
+-          if (complete.isConnected) complete.disabled = false;
+-        }
++        const completing = !task.completedAt;
++        optimisticAction({
++          apply: () => {
++            complete.textContent = completing ? '↶' : '✓';
++            complete.classList.toggle('workspace-task-open', !completing);
++            row.toggleAttribute('data-completed', completing);
++            return () => {
++              complete.textContent = completing ? '✓' : '↶';
++              complete.classList.toggle('workspace-task-open', completing);
++              row.toggleAttribute('data-completed', !completing);
++            };
++          },
++          send: async () => {
++            try { return await request({ operation: 'set-personal-completed', id: task.id, completed: completing }); }
++            catch (failure) { throw Object.assign(failure, {retryable: !failure.status || failure.status >= 500}); }
++          },
++          onSaved: () => {
++            status.textContent = completing ? label('أُنجزت المهمة.', 'Task completed.') : label('أُعيد فتح المهمة.', 'Task reopened.');
++            void load();
++          },
++          failureMessage: failure => failure.message || label('تعذّر تحديث المهمة.', 'Could not update the task.'),
++        }).catch(() => {}).finally(() => pending.delete(task.id));
+       }, 'workspace-task-complete');
+       if (!task.completedAt) complete.classList.add('workspace-task-open');
+       complete.disabled = pending.has(task.id);
+diff --git a/server.mjs b/server.mjs
+index 58ca0c2..388db8b 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -173,6 +173,7 @@ files.set('/staff-financial.js',['staff-financial.js','text/javascript']);
+ files.set('/document-alerts.js',['document-alerts.js','text/javascript']);
+ files.set('/correction-approval.js',['correction-approval.js','text/javascript']);
+ files.set('/background-save.js',['background-save.js','text/javascript']);
++files.set('/optimistic-save.js',['optimistic-save.js','text/javascript']);
+ files.set('/notification-preferences.js',['notification-preferences.js','text/javascript']);
+ files.set('/document-alert-popup.js',['document-alert-popup.js','text/javascript']);
+ files.set('/employee-enrichment.js',['employee-enrichment.js','text/javascript']);
+@@ -5416,6 +5417,61 @@ async function receivePunch(req, res) {
+   pendingPunches.push({ req, res, body, inputError, receivedAt:Date.now(), queuedAt: performance.now() });
+   schedulePunchFlush();
+ }
++// Quiet client retries send the same X-Dawamkom-Save-Id on every attempt.
++// If an earlier attempt already finished here, answer with that same reply
++// instead of applying the change a second time.
++const savedReplies = new Map();
++let savedReplyBytes = 0;
++const savedReplyLimit = {entries: 300, bytes: 64 * 1024 * 1024, ms: 10 * 60 * 1000};
++function saveReplyKey(req, path) {
++  const id = req.headers['x-dawamkom-save-id'];
++  if (req.method !== 'POST' || typeof id !== 'string' || !/^[A-Za-z0-9-]{8,80}$/.test(id)) return null;
++  return hash(id + '|' + path + '|' + (req.headers.cookie ?? ''));
++}
++function forgetSavedReply(key) {
++  const entry = savedReplies.get(key);
++  if (!entry) return;
++  savedReplyBytes -= entry.body.length;
++  savedReplies.delete(key);
++}
++export function replaySavedReply(req, res, path) {
++  const key = saveReplyKey(req, path);
++  if (!key) return false;
++  const entry = savedReplies.get(key);
++  if (entry && entry.expires > Date.now()) {
++    res.writeHead(entry.status, {...entry.headers, 'X-Dawamkom-Replayed': '1'});
++    res.end(entry.body);
++    return true;
++  }
++  forgetSavedReply(key);
++  const writeHead = res.writeHead, end = res.end;
++  let status = 200, headers = {};
++  res.writeHead = function (code, ...rest) {
++    status = code;
++    const given = rest.find(value => value && typeof value === 'object' && !Array.isArray(value));
++    if (given) headers = {...given};
++    return writeHead.call(this, code, ...rest);
++  };
++  res.end = function (chunk, ...rest) {
++    // Only remember finished answers; server errors stay retryable for real.
++    if (status < 500) {
++      const body = chunk == null ? Buffer.alloc(0) : Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
++      const {'Set-Cookie': _cookie, ...kept} = headers;
++      for (const name of ['Content-Type', 'Content-Encoding', 'Cache-Control']) {
++        const value = res.getHeader(name);
++        if (value !== undefined && kept[name] === undefined) kept[name] = value;
++      }
++      savedReplies.set(key, {status, headers: kept, body, expires: Date.now() + savedReplyLimit.ms});
++      savedReplyBytes += body.length;
++      for (const [oldKey, entry] of savedReplies) {
++        if (savedReplies.size <= savedReplyLimit.entries && savedReplyBytes <= savedReplyLimit.bytes && entry.expires > Date.now()) break;
++        forgetSavedReply(oldKey);
++      }
++    }
++    return end.call(this, chunk, ...rest);
++  };
++  return false;
++}
+ const server = createServer((req, res) => {
+   const path = req.url.split('?')[0];
+   res.setHeader('X-Dawamkom-Mode', runtime.mode);
+@@ -5452,6 +5508,7 @@ const server = createServer((req, res) => {
+     }
+     if(measure)res.setHeader('Server-Timing','queue;dur='+(started-queuedAt).toFixed(1)+
+       ', storage;dur='+(performance.now()-started).toFixed(1));
++    if (replaySavedReply(req, res, path)) return;
+     await handleRequest(req, res);
+   }).catch(error => failWorkspaceRequest(res, error));
+ });
+diff --git a/tests/save-retry-replay.test.mjs b/tests/save-retry-replay.test.mjs
+new file mode 100644
+index 0000000..1be780a
+--- /dev/null
++++ b/tests/save-retry-replay.test.mjs
+@@ -0,0 +1,71 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import {spawn} from 'node:child_process';
++import {createHash} from 'node:crypto';
++
++test('a repeated save attempt with the same save id is answered once and never applied twice', async () => {
++  const root = path.resolve(import.meta.dirname, '..'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dawamkom-save-replay-'));
++  for (const f of fs.readdirSync(root).filter(f => f.endsWith('.mjs'))) fs.copyFileSync(path.join(root, f), path.join(dir, f));
++  fs.cpSync(path.join(root, 'public'), path.join(dir, 'public'), {recursive: true});
++  const hash = value => createHash('sha256').update(value).digest('hex'), owner = 'f'.repeat(64), id = '11111111-1111-4111-8111-111111111111';
++  const workspace = {company: 'Fictional', slug: id, staff: [], staffRoles: ['Employee', 'Manager'], jobTitles: ['Assistant'], locations: [{id: 'a', name: 'A'}],
++    workSchedule: {days: [0, 1, 2, 3, 4, 6]}, workPeriods: [], workAssignments: [], requests: [], punches: [], leaveTypes: []};
++  const file = path.join(dir, '.dawamkom-partners.json');
++  fs.writeFileSync(file, JSON.stringify({partners: [{id, name: 'Fictional', email: 'owner@example.com',
++    account: {passwordHash: 'test-only', sessionHash: hash(owner), sessionExpires: Date.now() + 3600000}, workspace}], profile: {name: 'QA'}, demoCompanyStatus: 'deleted'}));
++  const env = {...process.env, PORT: '0', DAWAMAK_HOST: '127.0.0.1', DAWAMAK_RUNTIME_MODE: 'preview', DAWAMAK_PUBLIC_ORIGIN: 'https://example.test'};
++  for (const k of Object.keys(env)) if (/AWS|STORAGE|SES|MAIL|OAUTH|GOOGLE|VAPID|PUSH|BOOTSTRAP|SAMPLE/.test(k) || k === 'DAWAMAK_PORT') delete env[k];
++  const child = spawn(process.execPath, ['server.mjs'], {cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe']});
++  try {
++    const port = await new Promise((resolve, reject) => {
++      const timer = setTimeout(() => reject(Error('Timeout')), 15000);
++      child.stdout.on('data', value => { const match = String(value).match(/port (\d+)/); if (match) { clearTimeout(timer); resolve(match[1]); } });
++      child.on('exit', code => { clearTimeout(timer); reject(Error('Exit ' + code)); });
++    });
++    const base = 'http://127.0.0.1:' + port + '/company/' + id + '/api/';
++    const create = saveId => fetch(base + 'job-titles', {method: 'POST',
++      headers: {'Content-Type': 'application/json', Cookie: 'dawamkom_company=' + owner, ...(saveId ? {'X-Dawamkom-Save-Id': saveId} : {})},
++      body: JSON.stringify({name: 'Coordinator'})});
++    const first = await create('retry-test-0001');
++    assert.equal(first.status, 200);
++    const repeat = await create('retry-test-0001');
++    assert.equal(repeat.status, 200, 'the repeated attempt gets the original answer, not "already exists"');
++    assert.equal(repeat.headers.get('x-dawamkom-replayed'), '1');
++    assert.equal((await repeat.json()).jobTitles.filter(name => name === 'Coordinator').length, 1);
++    const stored = JSON.parse(fs.readFileSync(file)).partners[0].workspace.jobTitles;
++    assert.equal(stored.filter(name => name === 'Coordinator').length, 1, 'the change was saved exactly once');
++    const fresh = await create('retry-test-0002');
++    assert.equal(fresh.status, 400, 'a different save is processed normally');
++  } finally {
++    child.kill();
++    await new Promise(resolve => child.once('close', resolve));
++    fs.rmSync(dir, {recursive: true, force: true});
++  }
++});
++
++test('quiet retries resend the same save id after network drops and server errors, then stop', async () => {
++  const listeners = new Map();
++  globalThis.window = {addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name)};
++  const {sendWithRetry} = await import('../public/optimistic-save.js?retry-test');
++  const seen = [];
++  const replies = [() => { throw new TypeError('network down'); }, () => new Response('{}', {status: 503}), () => new Response('{"ok":true}', {status: 200})];
++  globalThis.fetch = async (url, options) => { seen.push(options.headers['X-Dawamkom-Save-Id']); return replies[seen.length - 1](); };
++  const response = await sendWithRetry('/api/x', {method: 'POST', headers: {}}, {delays: [0, 0, 0]});
++  assert.equal(response.status, 200);
++  assert.equal(seen.length, 3);
++  assert.equal(new Set(seen).size, 1, 'every attempt carries the same save id');
++  assert.equal(listeners.size, 0, 'the leave-page warning is removed once the save settles');
++
++  seen.length = 0;
++  globalThis.fetch = async (url, options) => { seen.push(options.headers['X-Dawamkom-Save-Id']); return new Response('{"error":"Invalid"}', {status: 400}); };
++  assert.equal((await sendWithRetry('/api/x', {method: 'POST', headers: {}}, {delays: [0, 0, 0]})).status, 400);
++  assert.equal(seen.length, 1, 'a refused change is not retried');
++
++  seen.length = 0;
++  globalThis.fetch = async () => { seen.push(1); throw new TypeError('offline'); };
++  await assert.rejects(sendWithRetry('/api/x', {method: 'POST', headers: {}}, {delays: [0, 0, 0]}), error => error.retryable === true);
++  assert.equal(seen.length, 4, 'one attempt plus three quiet retries');
++});
