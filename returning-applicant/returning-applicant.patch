@@ -1,0 +1,838 @@
+diff --git a/public/public-job-application.js b/public/public-job-application.js
+index 2a7a877..91dc425 100644
+--- a/public/public-job-application.js
++++ b/public/public-job-application.js
+@@ -116,129 +116,136 @@ function bindCityPicker(form) {
+   return set;
+ }
+ 
++const westernDigits = value => String(value ?? '').trim().replace(/[٠-٩۰-۹]/g,digit=>String(digit.charCodeAt(0)%16));
++
++function fillAnswers(form,answers) {
++  for (const question of form.querySelectorAll('[data-job-question]')) {
++    const value = answers?.[question.dataset.jobQuestion];
++    if (value===undefined) continue;
++    const controls = [...question.querySelectorAll('input,textarea,select')];
++    if (question.hasAttribute('data-multiple')) {
++      if (controls.some(control=>control.checked)) continue;
++      for (const control of controls) control.checked = value.includes(control.value);
++    } else if (!controls[0].value) controls[0].value = value;
++  }
++}
++
+ function bindIdentity(form,setCity) {
+   const panel=form.querySelector('[data-identity]');
+   if (!panel) return {proofs:()=>[],clear:()=>{}};
+-  const open=panel.querySelector('[data-identity-open]');
+-  const hint=panel.querySelector('[data-identity-hint]');
+-  const controls=panel.querySelector('[data-identity-controls]');
+-  const send=panel.querySelector('[data-send-code]');
+-  const confirm=panel.querySelector('[data-verify-code]');
+-  const manual=panel.querySelector('[data-manual-application]');
+-  const restore=panel.querySelector('[data-restore-contact]');
++  const message=panel.querySelector('[data-identity-message]');
++  const actions=panel.querySelector('[data-identity-actions]');
++  const accept=panel.querySelector('[data-identity-accept]');
++  const dismiss=panel.querySelector('[data-identity-dismiss]');
+   const codeFields=panel.querySelector('[data-code-fields]');
+-  const email=form.elements.verifyEmail;
++  const confirm=panel.querySelector('[data-verify-code]');
++  const resend=panel.querySelector('[data-resend-code]');
+   const code=form.elements.verifyCode;
+   const status=panel.querySelector('[data-identity-status]');
+-  const verified=new Map();
+-  const lower=value=>value.trim().toLowerCase();
+-  let challenge='';
+-  let matchedEmail='', contact=null, pending=false;
+-  const notify = () => {
+-    const draftEmail=form.elements.email;
+-    panel.hidden=!(draftEmail.value && draftEmail.validity.valid ||
+-      recruitmentPhoneKey(form.elements.phone?.value).length>=8 || verified.size);
+-    if (panel.hidden) return;
+-    hint.hidden=Boolean(verified.size);
+-    open.hidden=verified.has(lower(draftEmail.value));
+-    open.textContent=matchedEmail&&!verified.has(lower(draftEmail.value))&&draftEmail.value
+-      ? 'تحقق من البريد الجديد' : 'استرجاع بياناتي';
+-  };
+-  const collapse=()=>{
+-    controls.hidden=true;
+-    codeFields.hidden=true;
+-    email.disabled=code.disabled=true;
+-  };
+-  const clear=()=>{
+-    verified.clear();
+-    matchedEmail='';
+-    contact=null;
+-    restore.hidden=true;
+-    status.textContent='';
+-    collapse();
+-    notify();
+-  };
+-  form.elements.email.addEventListener('input',notify);
+-  form.elements.phone?.addEventListener('input',notify);
+-  open.onclick=()=>{
+-    controls.hidden=false;
+-    email.disabled=false;
+-    email.value=form.elements.email.value.trim();
+-    email.focus();
++  const emailField=form.elements.email, phoneField=form.elements.phone;
++  const checked=new Set();
++  let lookup='', challenge='', proof='', pending=false, closed=false, cooldown=0, timer=0;
++  const buttons=[accept,dismiss,confirm,resend];
++  const identity=()=>{
++    const email=emailField&&emailField.value.trim()&&emailField.validity.valid?emailField.value.trim().toLowerCase():'';
++    const phone=phoneField&&recruitmentPhoneKey(phoneField.value).length>=9?phoneField.value.trim():'';
++    return {email,phone};
+   };
+-  manual.onclick=()=>{
+-    clear();
+-    form.elements.email.focus();
+-  };
+-  restore.onclick=()=>{
+-    if (!contact) return;
+-    if(form.elements.name)form.elements.name.value=contact.name;
+-    if(form.elements.phone)form.elements.phone.value=contact.phone;
+-    if (!form.elements.email.value || lower(form.elements.email.value)===matchedEmail) form.elements.email.value=contact.email;
+-    if (contact.city) setCity(contact.city);
+-    restore.hidden=true;
+-    collapse();
+-    status.textContent='تمت تعبئة بياناتك. راجعها قبل الإرسال.';
+-    notify();
++  const tick=()=>{
++    clearInterval(timer);
++    const update=()=>{
++      const left=Math.max(0,Math.ceil((cooldown-Date.now())/1000));
++      resend.disabled=pending||left>0;
++      resend.textContent=left?'إعادة الإرسال بعد '+left.toLocaleString('ar-SA')+' ث':'إعادة إرسال الرمز';
++      if (!left) clearInterval(timer);
++    };
++    update();
++    timer=setInterval(update,1000);
+   };
+   const perform=async callback=>{
+     if (pending) return;
+     pending=true;
+-    send.disabled=confirm.disabled=manual.disabled=open.disabled=true;
++    buttons.forEach(button=>button.disabled=true);
+     try { await callback(); }
+-    catch(error) { status.textContent=readableError(error,'تعذّر التحقق. حاول مجددًا أو أكمل يدويًا.'); }
++    catch(error) { status.textContent=readableError(error,'تعذّر التحقق. حاول مجددًا أو أكمل النموذج يدويًا.'); }
+     finally {
+       pending=false;
+-      send.disabled=confirm.disabled=manual.disabled=open.disabled=false;
++      buttons.forEach(button=>button.disabled=false);
++      if (challenge) tick();
+     }
+   };
+-  send.onclick=()=>{
+-    email.required=true;
+-    const valid=email.reportValidity();
+-    email.required=false;
+-    if (!valid) return;
+-    void perform(async()=>{
+-      status.textContent='جارٍ إرسال رمز التحقق…';
+-      const result=await applicationRequest(form.dataset.endpoint+'/verification',{action:'send',email:email.value.trim()});
+-      challenge=result.challenge;
+-      codeFields.hidden=false;
+-      code.disabled=false;
+-      code.value='';
+-      status.textContent='أرسلنا رمزًا إلى البريد الذي أدخلته. صلاحية الرمز ٥ دقائق.';
+-      code.focus();
+-    });
++  const close=()=>{
++    closed=true;
++    panel.hidden=true;
++    clearInterval(timer);
++  };
++  const clear=()=>{ proof=''; };
++  const check=()=>{
++    if (closed||pending||proof||lookup) return;
++    const {email,phone}=identity();
++    const key=email+'|'+recruitmentPhoneKey(phone);
++    if ((!email&&!phone)||checked.has(key)) return;
++    checked.add(key);
++    void (async()=>{
++      try {
++        const result=await applicationRequest(form.dataset.endpoint+'/verification',{action:'lookup',email,phone});
++        if (!result.found || closed || proof) return;
++        lookup=result.lookup;
++        panel.hidden=false;
++        message.hidden=actions.hidden=false;
++      } catch { /* lookup is optional: the applicant simply fills the form. */ }
++    })();
+   };
+-  email.oninput=()=>{ challenge='';codeFields.hidden=true;code.disabled=true; };
++  emailField?.addEventListener('change',check);
++  phoneField?.addEventListener('change',check);
++  dismiss.onclick=close;
++  const sendCode=()=>perform(async()=>{
++    status.textContent='جارٍ إرسال رمز التحقق…';
++    const result=await applicationRequest(form.dataset.endpoint+'/verification',{action:'send',lookup});
++    challenge=result.challenge;
++    cooldown=Date.now()+60000;
++    message.hidden=actions.hidden=true;
++    codeFields.hidden=false;
++    code.disabled=false;
++    code.value='';
++    const minutes=Number(result.minutes||10).toLocaleString('ar-SA');
++    status.textContent=(result.channel==='whatsapp'
++      ? 'أرسلنا رمز التحقق إلى رقم الجوال المسجّل لدينا عبر واتساب.'
++      : 'أرسلنا رمز التحقق إلى البريد الإلكتروني المسجّل لدينا.')+' صلاحية الرمز '+minutes+' دقائق.';
++    code.focus();
++  });
++  accept.onclick=()=>void sendCode();
++  resend.onclick=()=>void sendCode();
+   confirm.onclick=()=>{
+-    const digits=code.value.trim().replace(/[٠-٩۰-۹]/g,digit=>String(digit.charCodeAt(0)%16));
++    const digits=westernDigits(code.value);
+     if (!/^\d{6}$/.test(digits)) { status.textContent='أدخل رمز التحقق المكوّن من ٦ أرقام.';code.focus();return; }
+     void perform(async()=>{
+       status.textContent='جارٍ التحقق…';
+-      const result=await applicationRequest(form.dataset.endpoint+'/verification',{action:'confirm',challenge,code:digits});
+-      if (verified.size>=2 && !verified.has(result.email)) {
+-        const replace=[...verified.keys()].find(address=>address!==matchedEmail);
+-        verified.delete(replace);
++      let result;
++      try { result=await applicationRequest(form.dataset.endpoint+'/verification',{action:'confirm',challenge,code:digits}); }
++      catch(error) {
++        if (/انتهت/.test(error.message)) { code.value=''; }
++        throw error;
++      }
++      proof=result.proof;
++      challenge='';
++      const saved=result.contact??{};
++      for (const key of ['name','phone','email']) {
++        const input=form.elements[key];
++        if (input && !input.value.trim() && saved[key]) input.value=saved[key];
+       }
+-      verified.set(result.email,result.proof);
++      if (saved.city && form.elements.city && !form.elements.city.value) setCity(saved.city);
++      fillAnswers(form,result.answers);
++      form.dispatchEvent(new Event('input',{bubbles:true}));
+       codeFields.hidden=true;
+       code.disabled=true;
+-      if (result.contact && (!matchedEmail || matchedEmail===result.email)) {
+-        contact=result.contact;
+-        matchedEmail=result.email;
+-        restore.hidden=false;
+-        status.textContent='وجدنا بياناتك المسجّلة. اضغط «تعبئة البيانات المحفوظة» لاسترجاعها.';
+-        restore.focus();
+-      } else {
+-        collapse();
+-        status.textContent='تم تأكيد البريد الإلكتروني. تقدر تكمل التقديم.';
+-        form.elements.email.focus();
+-      }
+-      notify();
++      clearInterval(timer);
++      status.textContent='تمت تعبئة بياناتك من طلبك السابق. راجعها وعدّل ما تريد، ثم أكمل الحقول الناقصة.';
++      (form.elements.name??form.querySelector('[data-job-question]:not([hidden]) input, [data-job-question]:not([hidden]) select, [data-job-question]:not([hidden]) textarea'))?.focus();
+     });
+   };
+-  for (const [field,button] of [[email,send],[code,confirm]]) field.addEventListener('keydown',event=>{
+-    if (event.key==='Enter') { event.preventDefault();button.click(); }
++  code.addEventListener('keydown',event=>{
++    if (event.key==='Enter') { event.preventDefault();confirm.click(); }
+   });
+-  notify();
+-  return {proofs:()=>[...verified.values()],clear};
++  return {proofs:()=>proof?[proof]:[],clear};
+ }
+diff --git a/public/recruitment-application-page.js b/public/recruitment-application-page.js
+index e340c4b..07f2be8 100644
+--- a/public/recruitment-application-page.js
++++ b/public/recruitment-application-page.js
+@@ -18,17 +18,14 @@ const contactInputs = {
+ };
+ 
+ const verificationFields = '<aside class="job-identity" data-identity hidden>'+
+-  '<p data-identity-hint>قد تكون بياناتك مسجّلة عندنا. تقدر تسترجعها بتأكيد بريدك الإلكتروني.</p>'+
+-  '<button class="button secondary" type="button" data-identity-open>استرجاع بياناتي</button>'+
+-  '<p data-identity-status role="status"></p>'+
+-  '<div data-identity-controls hidden>'+
+-  field('البريد الإلكتروني للتحقق','verifyEmail','email','maxlength="254" dir="ltr" disabled')+
+-  '<button class="button secondary" type="button" data-send-code>إرسال رمز التحقق</button>'+
++  '<p data-identity-message>لدينا معلوماتك من طلب توظيف سابق. اضغط موافق للتحقق وتعبئة بياناتك تلقائياً.</p>'+
++  '<div class="job-identity-actions" data-identity-actions><button class="button primary" type="button" data-identity-accept>موافق</button>'+
++  '<button class="button secondary" type="button" data-identity-dismiss>لا، أكمل بنفسي</button></div>'+
+   '<div data-code-fields hidden>'+field('رمز التحقق','verifyCode','text','maxlength="6" inputmode="numeric" autocomplete="one-time-code" dir="ltr" disabled')+
+-  '<button class="button primary" type="button" data-verify-code>تأكيد الرمز</button></div>'+
+-  '<button class="button secondary" type="button" data-restore-contact hidden>تعبئة البيانات المحفوظة</button>'+
+-  '<button class="button secondary" type="button" data-manual-application>متابعة يدويًا</button>'+
+-  '</div></aside>';
++  '<div class="job-identity-actions"><button class="button primary" type="button" data-verify-code>تأكيد الرمز</button>'+
++  '<button class="button secondary" type="button" data-resend-code>إعادة إرسال الرمز</button></div></div>'+
++  '<p data-identity-status role="status"></p>'+
++  '</aside>';
+ 
+ function questionMarkup({id,label,type,required,options,condition}) {
+   const name = 'answer-'+esc(id);
+@@ -49,7 +46,7 @@ function questionMarkup({id,label,type,required,options,condition}) {
+ export function renderApplicationPage({company,job,form,endpoint='',verification=false,preview=false}) {
+   const title = form?.title || 'رابط التقديم غير متاح';
+   const contactFields = enabledApplicationFields(form);
+-  const verify = verification && !preview && contactFields.includes('email');
++  const verify = verification && !preview && (contactFields.includes('email') || contactFields.includes('phone'));
+   return '<!doctype html><html lang="ar" dir="rtl" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
+     '<meta name="robots" content="noindex,nofollow"><title>'+esc(title)+'</title>'+
+     '<link rel="stylesheet" href="/style.css"><script type="module" src="/public-job-application.js"></script></head>'+
+@@ -58,8 +55,8 @@ export function renderApplicationPage({company,job,form,endpoint='',verification
+       (preview?'<p class="job-form-intro">معاينة فقط. لن يُحفظ أي طلب.</p>':'')+
+       (form.introduction?'<p class="job-form-intro">'+esc(form.introduction)+'</p>':'')+
+       '<form method="post" action="'+esc(endpoint)+'" data-job-application data-endpoint="'+esc(endpoint)+'" data-version="'+esc(form.version)+'"'+(preview?' data-preview':'')+'>'+
+-      (contactFields.length?'<section><h2>بيانات التواصل</h2>'+contactFields.map(key=>
+-        contactInputs[key]+(key==='email'&&verify?verificationFields:'')).join('')+'</section>':'')+
++      (contactFields.length?'<section><h2>بيانات التواصل</h2>'+contactFields.map(key=>contactInputs[key]).join('')+
++        (verify?verificationFields:'')+'</section>':'')+
+       (form.questions.length?'<section><h2>أسئلة التقديم</h2>'+form.questions.map(questionMarkup).join('')+'</section>':'')+
+       '<label hidden aria-hidden="true">اترك هذا الحقل فارغًا<input type="text" name="website" autocomplete="off" tabindex="-1"></label>'+
+       '<p data-application-alert role="alert"></p><button class="button primary" type="submit">إرسال طلب التقديم</button></form>'+
+diff --git a/public/style.css b/public/style.css
+index d86d209..bb7a85b 100644
+--- a/public/style.css
++++ b/public/style.css
+@@ -4826,7 +4826,9 @@ html[data-appearance=medium] #recruitment-application-editor { --job-builder-pag
+ .public-job-application .job-form-intro { white-space:pre-wrap; }
+ .public-job-application [hidden], .job-review-drawer [hidden], .job-duplicate-alert[hidden] { display:none !important; }
+ .public-job-application .job-identity { padding:.75rem; border-radius:.45rem; background:#e6f2ee; }
+-.job-identity [data-identity-controls] { margin-block-start:.65rem; }
++.job-identity [data-identity-message] { margin:0 0 .65rem; font-weight:600; }
++.job-identity .job-identity-actions { display:flex; flex-wrap:wrap; gap:.5rem; margin-block-start:.5rem; }
++.job-identity [data-code-fields] { margin-block-start:.25rem; }
+ .job-identity [role=status] { margin-block:.6rem; }
+ .job-identity [role=status]:empty { display:none; }
+ .job-city { display:grid; gap:.35rem; margin-block:.8rem; font-weight:650; }
+diff --git a/recruitment-application-forms.mjs b/recruitment-application-forms.mjs
+index aae2d91..88aa293 100644
+--- a/recruitment-application-forms.mjs
++++ b/recruitment-application-forms.mjs
+@@ -1,5 +1,5 @@
+ 
+-import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
++import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+ import { formatRecruitmentPhone, recruitmentPhoneKey, recruitmentContactPhoneKeys } from './public/recruitment-phone.js';
+ import { recruitmentLookup } from './public/recruitment-contacts.js';
+ import { saudiCities } from './public/recruitment-saudi-cities.js';
+@@ -93,7 +93,7 @@ function submittedAnswers(form, input) {
+         'اختر إجابة من الخيارات المعروضة.');
+     }
+     values.set(question.id,value);
+-    return [{label:question.label,value}];
++    return [{questionId:question.id,label:question.label,value}];
+   });
+ }
+ 
+@@ -102,6 +102,44 @@ export function applicationContactForEmail(recruitment,email) {
+   return matches.length === 1 && !matches[0].removedFromContactsOn ? matches[0] : null;
+ }
+ 
++// Returning applicant lookup: one clear, active person with an earlier application, or nothing.
++export function returningApplicant(recruitment,{email='',phone=''}={}) {
++  const address = emailText(email), key = phone ? recruitmentPhoneKey(phone) : '';
++  if (!address && !key) return null;
++  const found = new Map();
++  for (const contact of recruitment?.candidates ?? []) {
++    if ((address && emailText(contact.email) === address) ||
++      (key && recruitmentContactPhoneKeys(contact).includes(key))) found.set(contact.id,contact);
++  }
++  const [contact] = found.values();
++  return found.size === 1 && !contact.removedFromContactsOn && contact.applications?.length ? contact : null;
++}
++
++const fitsQuestion = (question,value) => {
++  if (question.type === 'multiple') {
++    const picked = Array.isArray(value) ? [...new Set(value.filter(item=>question.options.includes(item)))] : [];
++    return picked.length ? picked : undefined;
++  }
++  if (typeof value !== 'string' || !value) return;
++  if (conditionalTypes.has(question.type)) return choices(question).includes(value) ? value : undefined;
++  return value.length <= (question.type === 'long' ? 1000 : 200) ? value : undefined;
++};
++
++// Earlier answers that still fit this form: by question id, then by the same question text.
++export function applicationPreviousAnswers(contact,form,campaignId) {
++  const history = contact?.applications ?? [];
++  if (!history.length || !form) return {};
++  const source = history.find(item=>item.campaignId===campaignId) ??
++    history.reduce((latest,item)=>String(item.date??'')>=String(latest.date??'')?item:latest);
++  const answers = Array.isArray(source.answers) ? source.answers : [];
++  const byId = new Map(answers.filter(item=>item.questionId).map(item=>[item.questionId,item.value]));
++  const byLabel = new Map(answers.map(item=>[String(item.label??'').trim(),item.value]));
++  return Object.fromEntries(form.questions.flatMap(question=>{
++    const value = fitsQuestion(question,byId.has(question.id)?byId.get(question.id):byLabel.get(question.label.trim()));
++    return value === undefined ? [] : [[question.id,value]];
++  }));
++}
++
+ export function applicationContactFields(contact,form) {
+   if(!contact)return null;
+   const fields = {name:contact.name===unnamedApplicant?'':contact.name,phone:contact.phone||contact.number,
+@@ -186,7 +224,7 @@ function attachApplication(recruitment,contact,application,updateFields) {
+   return {changed:changed||contactChanged,added:!previous};
+ }
+ 
+-export function submitApplication(recruitment, id, body, today, verifiedEmails = []) {
++export function submitApplication(recruitment, id, body, today, verifiedPeople = []) {
+   const {campaign, form} = findApplicationForm(recruitment,id) ?? {};
+   requireValue(form && body.version === form.version, 'تغيّر نموذج التقديم. أعد فتح الرابط للمحاولة.');
+   const fields = new Set(enabledApplicationFields(form));
+@@ -211,11 +249,14 @@ export function submitApplication(recruitment, id, body, today, verifiedEmails =
+     ...(submissionKey?{submissionKey}:{}),
+     title:form.title,date:today,name,phone:formatRecruitmentPhone(rawPhone),email,city,answers:submittedAnswers(form,body.answers)};
+   const matches = contactMatches(recruitment,application);
+-  const confirmed = fields.has('email')?verifiedEmails.map(address=>applicationContactForEmail(recruitment,address)).filter(Boolean):[];
++  const confirmed = verifiedPeople.map(({contactId})=>recruitment.candidates.find(item=>
++    item.id===contactId && !item.removedFromContactsOn)).filter(Boolean);
+   const contact = confirmed[0];
++  const verifiedBy = verifiedPeople.find(item=>item.contactId===contact?.id)?.channel;
+   if (contact && !matches.some(match=>match.id!==contact.id &&
+       match.reasons.some(reason=>reason==='رقم الجوال مطابق'||reason==='البريد الإلكتروني مطابق')) &&
+-      confirmed.every(item=>item.id===contact.id) && verifiedEmails.includes(email)) {
++      confirmed.every(item=>item.id===contact.id)) {
++    if (verifiedBy) application.verifiedBy = verifiedBy;
+     const pending = recruitment.applicationReviews ?? [];
+     const resolved = pending.filter(item=>sameApplication(item.application,application));
+     if (resolved.length) recruitment.applicationReviews=pending.filter(item=>!resolved.includes(item));
+@@ -229,7 +270,7 @@ export function submitApplication(recruitment, id, body, today, verifiedEmails =
+     const pending = recruitment.applicationReviews ??= [];
+     if (pending.some(item=>sameApplication(item.application,application))) return false;
+     for (const known of confirmed) if (!matches.some(item=>item.id===known.id))
+-      matches.unshift({id:known.id,reasons:['البريد السابق متحقق منه']});
++      matches.unshift({id:known.id,reasons:['هوية المتقدم متحقق منها']});
+     pending.push({id:application.id,application,matches:matches.sort((a,b)=>
+       Number(b.reasons.some(reason=>reason.endsWith('مطابق')&&reason!=='الاسم الكامل مطابق'))-
+       Number(a.reasons.some(reason=>reason.endsWith('مطابق')&&reason!=='الاسم الكامل مطابق'))).slice(0,25)});
+@@ -286,44 +327,84 @@ export function resolveApplicationReview(data,{reviewId,candidateId,decision,ver
+   data.version++;
+ }
+ 
+-export class ApplicationEmailVerification {
+-  challenges = new Map();
+-  proofs = new Map();
+-  lastSent = new Map();
++export class WindowThrottle {
++  constructor(limit,windowMs){ this.limit=limit; this.windowMs=windowMs; this.buckets=new Map(); }
++  allow(key,now=Date.now()) {
++    for (const [id,bucket] of this.buckets) if (now-bucket.start>=this.windowMs) this.buckets.delete(id);
++    let bucket=this.buckets.get(key);
++    if (!bucket) { if (this.buckets.size>=10000) return false; bucket={start:now,count:0}; this.buckets.set(key,bucket); }
++    return ++bucket.count<=this.limit;
++  }
++}
++
++const minute = 60000, hour = 60*minute, day = 24*hour;
++export const applicantCodeMinutes = 10;
++
++// Codes for returning applicants. Kept in memory only and stored as a keyed hash, never as the code itself.
++export class ApplicantIdentityVerification {
++  constructor({dailyLimit=300,secret=randomBytes(32)}={}) {
++    this.secret = secret;
++    this.dailyLimit = dailyLimit;
++    this.lookups = new Map();
++    this.challenges = new Map();
++    this.proofs = new Map();
++    this.sent = new Map();
++    this.today = {start:0,count:0};
++  }
++  digest(id,code) { return createHmac('sha256',this.secret).update(id+':'+code).digest(); }
+   prune(now) {
+-    for (const entries of [this.challenges,this.proofs,this.lastSent]) {
++    for (const entries of [this.lookups,this.challenges,this.proofs]) {
+       for (const [id,entry] of entries) if (entry.expires<=now) entries.delete(id);
+     }
++    for (const [id,times] of this.sent) {
++      const recent = times.filter(time=>now-time<day);
++      if (recent.length) this.sent.set(id,recent); else this.sent.delete(id);
++    }
++  }
++  lookup(scope,contactId,channel,now=Date.now()) {
++    this.prune(now);
++    requireValue(this.lookups.size<10000,'محاولات كثيرة. حاول مجددًا بعد قليل.');
++    const id = randomUUID();
++    this.lookups.set(id,{scope,contactId,channel,expires:now+applicantCodeMinutes*minute});
++    return id;
+   }
+-  issue(scope,email,now=Date.now()) {
++  issue(scope,lookupId,now=Date.now()) {
+     this.prune(now);
+-    requireValue(this.challenges.size<10000 && this.lastSent.size<10000,'محاولات كثيرة. حاول مجددًا بعد قليل.');
+-    requireValue(!this.lastSent.has(email),'يمكن طلب رمز جديد بعد مرور دقيقة.');
++    const found = typeof lookupId==='string' && this.lookups.get(lookupId);
++    requireValue(found?.scope===scope,'انتهت المهلة. أعد إدخال بريدك أو رقم جوالك.');
++    const times = this.sent.get(found.contactId) ?? [];
++    requireValue(!times.some(time=>now-time<minute),'يمكن طلب رمز جديد بعد مرور دقيقة.');
++    requireValue(times.filter(time=>now-time<hour).length<3 && times.length<5,'طلبت رموزًا كثيرة. حاول لاحقًا أو أكمل النموذج يدويًا.');
++    if (now-this.today.start>=day) this.today={start:now,count:0};
++    requireValue(this.today.count<this.dailyLimit && this.challenges.size<10000,'التحقق غير متاح الآن. أكمل النموذج يدويًا.');
++    this.today.count++;
++    this.sent.set(found.contactId,[...times,now]);
++    for (const [id,entry] of this.challenges) if (entry.contactId===found.contactId && entry.scope===scope) this.challenges.delete(id);
+     const id = randomUUID(), code = String(randomInt(0,1000000)).padStart(6,'0');
+-    this.lastSent.set(email,{expires:now+60000});
+-    this.challenges.set(id,{scope,email,code,expires:now+300000,attempts:0});
+-    return {id,code};
++    this.challenges.set(id,{scope,contactId:found.contactId,channel:found.channel,hash:this.digest(id,code),
++      expires:now+applicantCodeMinutes*minute,attempts:0});
++    return {id,code,contactId:found.contactId,channel:found.channel};
+   }
+   verify(scope,id,code,now=Date.now()) {
+     this.prune(now);
+-    const entry = this.challenges.get(id);
++    const entry = typeof id==='string' && this.challenges.get(id);
+     requireValue(entry?.scope===scope,'انتهت صلاحية الرمز. اطلب رمزًا جديدًا.');
+     if (++entry.attempts>=5) this.challenges.delete(id);
+-    requireValue(typeof code==='string' && /^\d{6}$/.test(code) &&
+-      timingSafeEqual(Buffer.from(code),Buffer.from(entry.code)),'رمز التحقق غير صحيح.');
++    requireValue(typeof code==='string' && /^\d{6}$/.test(code) && timingSafeEqual(this.digest(id,code),entry.hash),
++      entry.attempts>=5?'انتهت محاولات هذا الرمز. اطلب رمزًا جديدًا.':'رمز التحقق غير صحيح.');
+     this.challenges.delete(id);
+     requireValue(this.proofs.size<10000,'تعذّر إكمال التحقق الآن. حاول مجددًا بعد قليل.');
+     const proof = randomUUID();
+-    this.proofs.set(proof,{scope,email:entry.email,expires:now+1800000});
+-    return {proof,email:entry.email};
++    this.proofs.set(proof,{scope,contactId:entry.contactId,channel:entry.channel,expires:now+30*minute});
++    return {proof,contactId:entry.contactId};
+   }
+-  emails(scope,tokens,now=Date.now()) {
++  people(scope,tokens,now=Date.now()) {
+     this.prune(now);
+     requireValue(Array.isArray(tokens) && tokens.length<=2,'بيانات التحقق غير صالحة.');
+     return tokens.map(token=>{
+-      const entry=this.proofs.get(token);
+-      requireValue(entry?.scope===scope,'انتهت صلاحية التحقق. أعد التحقق أو أرسل الطلب للمراجعة.');
+-      return entry.email;
++      const entry=typeof token==='string' && this.proofs.get(token);
++      requireValue(entry?.scope===scope,'انتهت صلاحية التحقق. أعد التحقق أو أرسل الطلب كما هو.');
++      return {contactId:entry.contactId,channel:entry.channel};
+     });
+   }
+ }
+diff --git a/server.mjs b/server.mjs
+index 58ca0c2..6f7cd21 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -6,7 +6,7 @@ import {documentMaxBytes,documentDisplayName} from './public/document-reader.js'
+ import {documentSuggestionTextLimit,suggestDocument} from './document-suggestions.mjs';
+ import {accountWallet} from './account-wallet.mjs';
+ import { recruitmentCriteria, recruitmentEnglishAssessments, recruitmentRejectionAlerts, recruitmentVisitResponseAlerts, recruitmentState, updateRecruitment, recruitmentSources, normalizeRecruitmentPhones, recruitmentContactPage, recruitmentSuggestions } from './recruitment.mjs';
+-import { recruitmentContactPhoneKeys } from './public/recruitment-phone.js';
++import { recruitmentContactPhoneKeys, recruitmentPhoneKey } from './public/recruitment-phone.js';
+ import { contactDuplicateCounts, contactDuplicatePage, resolveContactDuplicate } from './recruitment-contact-merge.mjs';
+ import { recruitmentSuggestionHeaders, suggestRecruitmentColumns } from './recruitment-column-suggestions.mjs';
+ import {hasAdministration,hasRolePermission,hasDocumentWalletAccess,eligibleRequestApprover,canDistributePermissions,authorizeRoleAction,updateRolePermissions,permissionsFor,payrollNoticeEligible,approvalRole,approvalStepMembers,eligibleApprovalRoles} from './public/role-permissions.js';
+@@ -21,7 +21,7 @@ import {officialHolidays,holidaySettings,officialHolidaysOn,holidayCalendarSnaps
+ import {runtime, assertRuntimeWrite} from './runtime-mode.mjs';
+ import {effectiveNotificationPreferences,effectiveNotificationSettings,documentReminderDays,documentExpiryStatus} from './public/notification-preferences.js';
+ import {applyPunchCorrection, correctionPeriods, periodPunches} from './public/punch-correction.js';
+-import { applicationContactFields, applicationContactForEmail, applicationFormPage, ApplicationEmailVerification, applicationReviewPage, deleteApplicationForm, findApplicationForm, resolveApplicationReview, saveApplicationForm, submitApplication, validApplicationEmail } from './recruitment-application-forms.mjs';
++import { applicantCodeMinutes, ApplicantIdentityVerification, applicationContactFields, applicationFormPage, applicationPreviousAnswers, applicationReviewPage, returningApplicant, WindowThrottle, deleteApplicationForm, findApplicationForm, resolveApplicationReview, saveApplicationForm, submitApplication, validApplicationEmail } from './recruitment-application-forms.mjs';
+ import { enabledApplicationFields } from './public/recruitment-application-page.js';
+ import {requestRecovery,consumeRecovery,RecoveryThrottle,recoveryMessage} from './password-recovery.mjs';
+ import {accountEmail,invitationEmail,payrollApprovedEmail,followUpAssignmentEmail,followUpMentionEmail,newEmploymentEmail,endedEmploymentEmail,activationEmailSent,recordActivationEmail} from './public/account-email.js';
+@@ -2461,9 +2461,39 @@ async function deliverRecoveryMail(job, changed=false) {
+ }
+ const recoveryThrottle=new RecoveryThrottle();
+ const applicationThrottle=new RecoveryThrottle();
+-const applicationMailThrottle=new RecoveryThrottle();
+-const applicationVerification=new ApplicationEmailVerification();
+-const applicationVerificationAvailable=Boolean(runtime.delivery && (process.env.DAWAMAK_SES_FROM || process.env.DAWAMAK_MAIL_WEBHOOK));
++const applicationMailAvailable=Boolean(runtime.delivery && (process.env.DAWAMAK_SES_FROM || process.env.DAWAMAK_MAIL_WEBHOOK));
++const applicationWhatsAppAvailable=Boolean(runtime.delivery && process.env.DAWAMAK_WHATSAPP_TOKEN && process.env.DAWAMAK_WHATSAPP_PHONE_ID);
++const applicationVerificationAvailable=applicationMailAvailable||applicationWhatsAppAvailable;
++const applicationVerification=new ApplicantIdentityVerification({dailyLimit:Number(process.env.DAWAMAK_APPLICANT_CODES_PER_DAY)||300});
++const applicationLookupThrottle=new WindowThrottle(10,15*60000);
++const applicationLookupDailyThrottle=new WindowThrottle(30,24*3600000);
++const applicationCodeThrottle=new WindowThrottle(5,3600000);
++// WhatsApp Cloud API authentication template (copy-code button). The code goes in the body and in the button.
++async function deliverWhatsAppCode(to,code) {
++  const version=process.env.DAWAMAK_WHATSAPP_API_VERSION||'v23.0';
++  const url='https://graph.facebook.com/'+encodeURIComponent(version)+'/'+encodeURIComponent(process.env.DAWAMAK_WHATSAPP_PHONE_ID)+'/messages';
++  try {
++    const response=await fetch(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
++      headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.DAWAMAK_WHATSAPP_TOKEN},
++      body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',to,type:'template',template:{
++        name:process.env.DAWAMAK_WHATSAPP_TEMPLATE||'otp_code_ar',
++        language:{code:process.env.DAWAMAK_WHATSAPP_TEMPLATE_LANGUAGE||'ar'},
++        components:[{type:'body',parameters:[{type:'text',text:code}]},
++          {type:'button',sub_type:'url',index:'0',parameters:[{type:'text',text:code}]}],
++      }})});
++    if (!response.ok) {
++      const detail=await response.json().catch(()=>null);
++      console.error('WhatsApp code unavailable:',response.status,detail?.error?.code??'',detail?.error?.error_subcode??'');
++      return false;
++    }
++    return true;
++  } catch(error) {console.error('WhatsApp code unavailable:',error.name);return false;}
++}
++const applicantCodeChannel=contact=>{
++  const phone=recruitmentPhoneKey(contact.phone||contact.number);
++  if (applicationWhatsAppAvailable && /^\d{8,15}$/.test(phone)) return 'whatsapp';
++  if (applicationMailAvailable && validApplicationEmail(String(contact.email??'').trim().toLowerCase())) return 'email';
++};
+ const applicationVerifyRoute = /^\/api\/job-application\/([a-f0-9-]{36})\/verification$/i;
+ 
+ function employmentMailRecipients(workspace, endingStaffId) {
+@@ -2891,8 +2921,8 @@ export async function handleRequest(req, res, punchBatch) {
+       if (req.method==='POST' && verifyRoute) {
+         const recruitment=partner.workspace.recruitment;
+         const application=findApplicationForm(recruitment,verifyRoute[1]);
+-        if (!application || !enabledApplicationFields(application.form).includes('email'))
+-          return send(404,{error:'التحقق بالإيميل غير متاح لهذا النموذج.'});
++        const identityFields=application?enabledApplicationFields(application.form).filter(key=>key==='email'||key==='phone'):[];
++        if (!identityFields.length) return send(404,{error:'التحقق غير متاح لهذا النموذج.'});
+         if (!applicationVerificationAvailable) return send(503,{error:'التحقق غير متاح الآن. يمكنك متابعة التقديم يدويًا.'});
+         if (!req.headers['content-type']?.startsWith('application/json')) return send(415,{error:'الطلب غير صالح.'});
+         let size=0;
+@@ -2906,28 +2936,43 @@ export async function handleRequest(req, res, punchBatch) {
+         try {input=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+         catch {return send(400,{error:'الطلب غير صالح.'});}
+         const scope=partner.id+'|'+verifyRoute[1];
++        const source=hash(String(req.headers['x-forwarded-for']??req.socket.remoteAddress??'').split(',').at(-1).trim());
++        if (input?.action==='lookup') {
++          const email=identityFields.includes('email')&&typeof input.email==='string'?input.email.trim().toLowerCase():'';
++          const phone=identityFields.includes('phone')&&typeof input.phone==='string'?input.phone.trim().slice(0,40):'';
++          const phoneKey=phone?recruitmentPhoneKey(phone):'';
++          const usable={email:validApplicationEmail(email)?email:'',phone:/^\d{8,15}$/.test(phoneKey)?phone:''};
++          if (!usable.email && !usable.phone) return send(400,{error:'أدخل بريدًا إلكترونيًا أو رقم جوال صحيحًا.'});
++          if (!applicationLookupThrottle.allow(partner.id+'|'+source) || !applicationLookupDailyThrottle.allow(partner.id+'|'+source))
++            return send(200,{found:false});
++          const contact=returningApplicant(recruitment,usable);
++          const channel=contact&&applicantCodeChannel(contact);
++          if (!channel) return send(200,{found:false});
++          return send(200,{found:true,lookup:applicationVerification.lookup(scope,contact.id,channel)});
++        }
+         if (input?.action==='send') {
+-          const email=typeof input.email==='string'?input.email.trim().toLowerCase():'';
+-          if (!validApplicationEmail(email)) return send(400,{error:'أدخل بريدًا إلكترونيًا صحيحًا.'});
+-          const source=hash(String(req.headers['x-forwarded-for']??req.socket.remoteAddress??'').split(',').at(-1).trim());
+-          if (!applicationMailThrottle.allow(source)) return send(429,{error:'محاولات كثيرة. حاول لاحقًا.'});
++          if (!applicationCodeThrottle.allow(partner.id+'|'+source)) return send(429,{error:'محاولات كثيرة. حاول لاحقًا أو أكمل النموذج يدويًا.'});
+           let issued;
+-          try { issued=applicationVerification.issue(scope,email); }
++          try { issued=applicationVerification.issue(scope,input.lookup); }
+           catch(error) {return send(429,{error:error.message});}
+-          const result=await deliverMonthlyEmployeeMail({to:email,subject:'رمز التحقق لنموذج التقديم | دوامكم',
+-            text:'رمز التحقق هو '+issued.code+'\nصالح لمدة ٥ دقائق. إذا لم تطلب الرمز، تجاهل هذه الرسالة.'});
+-          if (!result.sent) return send(503,{error:'تعذّر إرسال الرمز. حاول بعد دقيقة أو تابع التقديم يدويًا.'});
+-          return send(200,{challenge:issued.id});
++          const contact=recruitment.candidates.find(item=>item.id===issued.contactId);
++          let sent=false;
++          if (contact && issued.channel==='whatsapp') sent=await deliverWhatsAppCode(recruitmentPhoneKey(contact.phone||contact.number),issued.code);
++          else if (contact && issued.channel==='email') sent=(await deliverMonthlyEmployeeMail({to:String(contact.email).trim().toLowerCase(),
++            subject:'رمز التحقق لنموذج التقديم | دوامكم',
++            text:'رمز التحقق هو '+issued.code+'\nصالح لمدة '+applicantCodeMinutes+' دقائق. لا تشاركه مع أحد. إذا لم تطلب الرمز، تجاهل هذه الرسالة.'})).sent;
++          if (!sent) return send(503,{error:'تعذّر إرسال الرمز. حاول بعد دقيقة أو أكمل النموذج يدويًا.'});
++          return send(200,{challenge:issued.id,channel:issued.channel,minutes:applicantCodeMinutes});
+         }
+         if (input?.action==='confirm') {
+           try {
+             const verified=applicationVerification.verify(scope,input.challenge,input.code);
+             const current=partners.find(item=>item.id===partner.id);
+             const published=current&&!current.suspended&&findApplicationForm(current.workspace.recruitment,verifyRoute[1]);
+-            if (!published || !enabledApplicationFields(published.form).includes('email'))
+-              return send(404,{error:'التحقق بالإيميل غير متاح لهذا النموذج.'});
+-            const saved=applicationContactForEmail(current.workspace.recruitment,verified.email);
+-            return send(200,{...verified,contact:applicationContactFields(saved,published.form)});
++            if (!published) return send(404,{error:'رابط التقديم غير متاح.'});
++            const saved=current.workspace.recruitment.candidates.find(item=>item.id===verified.contactId&&!item.removedFromContactsOn);
++            return send(200,{proof:verified.proof,contact:applicationContactFields(saved,published.form),
++              answers:applicationPreviousAnswers(saved,published.form,published.campaign.id)});
+           } catch (error) {return send(400,{error:error.message});}
+         }
+         return send(400,{error:'الطلب غير صالح.'});
+@@ -4095,8 +4140,7 @@ export async function handleRequest(req, res, punchBatch) {
+       const recruitment=structuredClone(current);
+       let changed;
+       try {
+-        const verified=enabledApplicationFields(application.form).includes('email')
+-          ? applicationVerification.emails(partner.id+'|'+token,body.verification??[]) : [];
++        const verified=applicationVerification.people(partner.id+'|'+token,body.verification??[]);
+         changed=submitApplication(recruitment,token,body,date(),verified);
+       }
+       catch(error){return send(400,{error:error.message});}
+diff --git a/tests/recruitment-application-identity.test.mjs b/tests/recruitment-application-identity.test.mjs
+index 25236b5..12d0b1f 100644
+--- a/tests/recruitment-application-identity.test.mjs
++++ b/tests/recruitment-application-identity.test.mjs
+@@ -1,11 +1,12 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+-import { applicationContactFields, applicationContactForEmail, ApplicationEmailVerification, applicationReviewPage,
++import { applicationContactFields, applicationContactForEmail, ApplicantIdentityVerification, applicationPreviousAnswers, applicationReviewPage, returningApplicant,
+   deleteApplicationForm, findApplicationForm, resolveApplicationReview, saveApplicationForm, submitApplication } from '../recruitment-application-forms.mjs';
+ 
+ const today='2026-12-08';
+ const saved={id:'old',name:'هدى خالد القحطاني',phone:'966555010472',email:'old@example.test',
+-  city:'تبوك',doNotContact:true,englishAssessment:{value:5}};
++  city:'تبوك',doNotContact:true,englishAssessment:{value:5},applications:[]};
++const verifiedOld=[{contactId:'old',channel:'whatsapp'}];
+ 
+ function fixture(contacts=[saved]) {
+   const campaign={id:'reception',title:'موظف استقبال'};
+@@ -30,7 +31,7 @@ test('an existing 15-question form can save and receive 30 answers and rejects 3
+   assert.throws(()=>saveApplicationForm(campaign,{...expanded,questions:[...expanded.questions,questions[30]]}),/٣٠ سؤالًا/);
+   assert.equal(campaign.applicationForm,expanded);
+   const answers=Object.fromEntries(expanded.questions.map(({id},i)=>[id,'إجابة '+(i+1)]));
+-  assert.equal(submit({answers},[saved.email]),true);
++  assert.equal(submit({answers},verifiedOld),true);
+   assert.equal(recruitment.candidates[0].applications[0].answers.length,30);
+ });
+ 
+@@ -41,7 +42,7 @@ test('editing preserves creation dates and deleting a form preserves its receive
+   saveApplicationForm(campaign,{...original,title:'نموذج استقبال محدث'});
+   assert.equal(campaign.applicationForm.createdAt,original.createdAt);
+   assert.equal(campaign.applicationForm.id,original.id);
+-  assert.equal(submit({},[saved.email]),true);
++  assert.equal(submit({},verifiedOld),true);
+   const answers=structuredClone(recruitment.candidates[0].applications);
+   assert.equal(answers.length,1);
+   assert.equal(deleteApplicationForm(campaign,original.id,original.version),false);
+@@ -57,28 +58,81 @@ test('editing preserves creation dates and deleting a form preserves its receive
+   assert.equal(campaign.applicationForm.createdAt,undefined);
+ });
+ 
+-test('email codes expire, are limited to five attempts, and cannot be reused or moved to another form',()=>{
+-  const verification=new ApplicationEmailVerification();
+-  const original=verification.issue('company|first-form',saved.email,0);
+-  assert.throws(()=>verification.issue('company|first-form',saved.email,59000),/دقيقة/);
+-  assert.throws(()=>verification.verify('company|another-form',original.id,original.code,59000),/انتهت/);
++test('applicant codes are hashed, last ten minutes, allow five tries, limit resends and cannot move forms',()=>{
++  const verification=new ApplicantIdentityVerification({dailyLimit:100});
++  const lookup=verification.lookup('company|first-form','old','whatsapp',0);
++  assert.throws(()=>verification.issue('company|another-form',lookup,0),/انتهت/);
++  const original=verification.issue('company|first-form',lookup,0);
++  assert.equal(original.channel,'whatsapp');
++  const stored=[...verification.challenges.values()][0];
++  assert.equal(stored.code,undefined);
++  assert.ok(!JSON.stringify(stored).includes(original.code));
++  assert.throws(()=>verification.issue('company|first-form',lookup,59000),/دقيقة/);
++  assert.throws(()=>verification.verify('company|another-form',original.id,original.code,1000),/انتهت/);
+   const wrong=original.code==='123456'?'234567':'123456';
+-  for(let attempt=0;attempt<5;attempt++)
+-    assert.throws(()=>verification.verify('company|first-form',original.id,wrong,59000),/غير صحيح/);
+-  assert.throws(()=>verification.verify('company|first-form',original.id,original.code,59000),/انتهت/);
+-  const next=verification.issue('company|first-form',saved.email,61000);
+-  const result=verification.verify('company|first-form',next.id,next.code,62000);
+-  assert.throws(()=>verification.verify('company|first-form',next.id,next.code,62000),/انتهت/);
+-  assert.throws(()=>verification.emails('another-company|first-form',[result.proof],62000),/انتهت/);
+-  assert.deepEqual(verification.emails('company|first-form',[result.proof],62000),[saved.email]);
+-  assert.throws(()=>verification.emails('company|first-form',[result.proof],1862001),/انتهت/);
++  for(let attempt=0;attempt<4;attempt++)
++    assert.throws(()=>verification.verify('company|first-form',original.id,wrong,1000),/غير صحيح/);
++  assert.throws(()=>verification.verify('company|first-form',original.id,wrong,1000),/انتهت محاولات/);
++  assert.throws(()=>verification.verify('company|first-form',original.id,original.code,1000),/انتهت/);
++  const lookup2=verification.lookup('company|first-form','old','whatsapp',61000);
++  const late=verification.issue('company|first-form',lookup2,61000);
++  assert.throws(()=>verification.verify('company|first-form',late.id,late.code,61000+600000),/انتهت/);
++  const lookup3=verification.lookup('company|first-form','old','whatsapp',130000);
++  const next=verification.issue('company|first-form',lookup3,130000);
++  const result=verification.verify('company|first-form',next.id,next.code,131000);
++  assert.equal(result.contactId,'old');
++  assert.throws(()=>verification.verify('company|first-form',next.id,next.code,131000),/انتهت/);
++  assert.throws(()=>verification.people('another-company|first-form',[result.proof],131000),/انتهت/);
++  assert.deepEqual(verification.people('company|first-form',[result.proof],131000),verifiedOld);
++  assert.throws(()=>verification.people('company|first-form',[result.proof],131000+1800001),/انتهت/);
++  const lookup4=verification.lookup('company|first-form','old','whatsapp',200000);
++  assert.throws(()=>verification.issue('company|first-form',lookup4,200000),/رموزًا كثيرة/);
++});
++
++test('the site-wide daily cap stops codes for everyone',()=>{
++  const verification=new ApplicantIdentityVerification({dailyLimit:1});
++  verification.issue('c|f',verification.lookup('c|f','a','email',0),0);
++  assert.throws(()=>verification.issue('c|f',verification.lookup('c|f','b','email',0),0),/غير متاح/);
++  verification.issue('c|f',verification.lookup('c|f','b','email',86400000),86400000);
++});
++
++test('returning applicant lookup only answers for one clear person with an earlier application',()=>{
++  const withApplication={...saved,applications:[{campaignId:'x',answers:[]}]};
++  const other={id:'other',name:'ريم',phone:'966555010473',email:'other@example.test',applications:[{}]};
++  const recruitment={candidates:[withApplication,other,{id:'imported',phone:'966555010474',email:'imported@example.test'}]};
++  assert.equal(returningApplicant(recruitment,{email:'OLD@example.test'})?.id,'old');
++  assert.equal(returningApplicant(recruitment,{phone:'0555010472'})?.id,'old');
++  assert.equal(returningApplicant(recruitment,{phone:'٠٥٥٥٠١٠٤٧٢',email:'old@example.test'})?.id,'old');
++  assert.equal(returningApplicant(recruitment,{email:'old@example.test',phone:'0555010473'}),null);
++  assert.equal(returningApplicant(recruitment,{email:'imported@example.test'}),null);
++  assert.equal(returningApplicant(recruitment,{email:'nobody@example.test'}),null);
++  assert.equal(returningApplicant(recruitment,{}),null);
++  assert.equal(returningApplicant({candidates:[{...withApplication,removedFromContactsOn:'2026-12-01'}]},{email:saved.email}),null);
++});
++
++test('earlier answers fill the current form by question id or matching question text, only when still valid',()=>{
++  const form={questions:[
++    {id:'q1',label:'المؤهل',type:'choice',options:['بكالوريوس','ماجستير']},
++    {id:'q2',label:'الأيام',type:'multiple',options:['الأحد','الاثنين']},
++    {id:'q3',label:'نبذة',type:'long',options:[]},
++    {id:'q4',label:'سؤال جديد',type:'short',options:[]},
++    {id:'q5',label:'الخبرة',type:'yesNo',options:[]},
++  ]};
++  const contact={applications:[
++    {campaignId:'old',date:'2026-01-01',answers:[{label:'المؤهل',value:'دبلوم'}]},
++    {campaignId:'recent',date:'2026-06-01',answers:[{label:'المؤهل',value:'ماجستير'},{label:'الأيام',value:['الأحد','الجمعة']},
++      {questionId:'q3',label:'نص قديم',value:'خبرة في الاستقبال'},{label:'الخبرة',value:'ربما'}]},
++  ]};
++  assert.deepEqual(applicationPreviousAnswers(contact,form,'another'),{q1:'ماجستير',q2:['الأحد'],q3:'خبرة في الاستقبال'});
++  assert.deepEqual(applicationPreviousAnswers(contact,form,'old'),{});
++  assert.deepEqual(applicationPreviousAnswers({},form,'x'),{});
+ });
+ 
+ test('verified identity updates existing fields and preserves contact restrictions and earlier submissions',()=>{
+   const {campaign,recruitment,submit}=fixture();
+   const [contact]=recruitment.candidates;
+-  assert.equal(submit({name:'هدى القحطاني'},[saved.email]),true);
+-  assert.equal(submit({name:'هدى خالد القحطاني',email:'new@example.test'},[saved.email,'new@example.test']),true);
++  assert.equal(submit({name:'هدى القحطاني'},verifiedOld),true);
++  assert.equal(submit({name:'هدى خالد القحطاني',email:'new@example.test'},verifiedOld),true);
+   assert.equal(contact.name,saved.name);
+   assert.equal(contact.email,'new@example.test');
+   assert.equal(contact.phone,'966555010472');
+@@ -87,13 +141,22 @@ test('verified identity updates existing fields and preserves contact restrictio
+   assert.deepEqual(contact.englishAssessment,{value:5});
+   assert.equal(contact.applications.length,1);
+   assert.equal(contact.applications[0].previousSubmissions[0].name,'هدى القحطاني');
++  assert.equal(contact.applications[0].verifiedBy,'whatsapp');
++  assert.equal(recruitment.candidates.length,1);
+   assert.equal(campaign.applicationForm.submissionCount,1);
++  const second={id:'cashier',title:'كاشير'};
++  saveApplicationForm(second,{title:'التقديم على كاشير',introduction:'',active:true,questions:[]});
++  recruitment.campaigns.push(second);
++  assert.equal(submitApplication(recruitment,second.applicationForm.id,{name:saved.name,phone:saved.phone,email:'new@example.test',
++    city:'',answers:{},version:second.applicationForm.version},today,verifiedOld),true);
++  assert.equal(recruitment.candidates.length,1);
++  assert.equal(contact.applications.length,2);
+ });
+ 
+ test('unverified matches queue once, and review can merge into an existing contact or keep separate',()=>{
+   const {recruitment,submit}=fixture();
+-  assert.equal(submit({email:'updated@example.test'},[saved.email]),true);
+-  assert.equal(submit({email:'updated@example.test'},[saved.email]),false);
++  assert.equal(submit({email:'updated@example.test'}),true);
++  assert.equal(submit({email:'updated@example.test'}),false);
+   assert.equal(recruitment.candidates.length,1);
+   assert.equal(recruitment.candidates[0].email,saved.email);
+   const {items}=applicationReviewPage(recruitment,new URLSearchParams());
+@@ -111,7 +174,7 @@ test('unverified matches queue once, and review can merge into an existing conta
+ test('conflicting existing contact fields stay out of the primary record even when the review is merged',()=>{
+   const second={id:'another',name:'ريم آل سالم',phone:'966555010473',email:'another@example.test'};
+   const {recruitment,submit}=fixture([saved,second]);
+-  assert.equal(submit({phone:second.phone},[saved.email]),true);
++  assert.equal(submit({phone:second.phone},verifiedOld),true);
+   const id=recruitment.applicationReviews[0].id;
+   const review=applicationReviewPage(recruitment,new URLSearchParams({id}));
+   assert.equal(review.matches.length,2);
+@@ -141,7 +204,7 @@ test('copied questions get new identifiers, hidden follow-ups are ignored, and c
+   assert.throws(()=>submit({answers:{...answers,[days.id]:['الأحد','الأحد']}}),/اختر الإجابات/);
+   assert.equal(submit({answers}),true);
+   assert.deepEqual(recruitment.candidates[0].applications[0].answers,[
+-    {label:'هل لديك خبرة؟',value:'لا'},{label:'الأيام',value:['الأحد','الاثنين']},
++    {questionId:experience.id,label:'هل لديك خبرة؟',value:'لا'},{questionId:days.id,label:'الأيام',value:['الأحد','الاثنين']},
+   ]);
+ });
+ 
+@@ -162,7 +225,7 @@ test('older forms retain all four fields and saving a form preserves explicitly
+ test('a sparse form ignores omitted fields and preserves them when a matching contact is merged',()=>{
+   const {campaign,recruitment,submit}=fixture([saved,{...saved,id:'blank',name:'سجل تجريبي',phone:'',email:''}]);
+   saveApplicationForm(campaign,{...campaign.applicationForm,contactFields:['phone']});
+-  const result=submit({name:null,email:'uncollected@example.test',city:'invalid'},[saved.email]);
++  const result=submit({name:null,email:'uncollected@example.test',city:'invalid'});
+   assert.equal(result,true);
+   const review=applicationReviewPage(recruitment,new URLSearchParams({id:recruitment.applicationReviews[0].id}));
+   assert.deepEqual(review.matches.map(item=>item.id),['old']);
